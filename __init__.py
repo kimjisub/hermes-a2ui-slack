@@ -104,6 +104,8 @@ def _state_path() -> Path:
 
 
 STORE = core.SurfaceStore(_state_path())
+# One chat.update per second per card (Slack's message-update rate); live re-renders coalesce.
+THROTTLE = core.Throttle(interval=1.0)
 
 
 # --- Slack I/O ------------------------------------------------------------------------
@@ -236,7 +238,7 @@ async def _handle_action(ack: Any, body: dict, action: dict) -> None:
     # ctx.inject_message only schedules the turn (it returns once the gateway accepted it), so
     # calling it from the loop thread inside handle_click does not block the loop on the turn.
     outcome = await core.handle_click(body, action, store=STORE, slack=_slack_ops(team_id),
-                                      inject=_inject, authorize=_authorize)
+                                      inject=_inject, authorize=_authorize, throttle=THROTTLE)
     logger.info("a2ui-slack: click %s -> %s", action.get("action_id"), outcome)
 
 

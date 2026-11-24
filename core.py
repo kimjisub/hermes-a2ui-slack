@@ -6,6 +6,7 @@ with fakes.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ from typing import Any, Awaitable, Callable, Optional
 from . import catalog as _catalog
 from . import validate
 from .functions import set_path
-from .renderer import (BUTTON_ACTION, TAB_ACTION, apply_state_values, clip, esc, plain, press_failures, render_surface,
+from .renderer import (BUTTON_ACTION, INPUT_ACTION, TAB_ACTION, apply_state_values, clip, esc, plain, press_failures, render_surface,
                        resolve_action_ex)
 
 MAX_COMPONENTS = 300
@@ -244,7 +245,8 @@ async def commit(store: SurfaceStore, session: Session, work: dict, slack: Slack
             results.append({"surfaceId": key.split(":", 1)[1], "op": "deleted"})
             continue
         rendered = render_record(rec)
-        rec["inputs"], rec["buttons"], rec["tabs"] = rendered.inputs, rendered.buttons, rendered.tabs
+        rec["inputs"], rec["buttons"], rec["tabs"], rec["live"] = (rendered.inputs, rendered.buttons,
+                                                                   rendered.tabs, rendered.live)
         if rec.get("ts"):
             await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
             op = "updated"
@@ -294,6 +296,46 @@ def action_message(action: dict, user_id: str, data_model: Optional[dict]) -> st
     return clip("\n".join(lines), MAX_INJECT_CHARS)
 
 
+class Throttle:
+    """Per-surface rate limit and coalescing for ``chat.update``.
+
+    ``wait(key)`` spaces updates of one message at least ``interval`` seconds apart (Slack allows
+    about one message update per second). ``schedule(key, job)`` coalesces: while a job for *key*
+    is already waiting, later requests are dropped, because the job re-reads the latest state when
+    it runs."""
+
+    def __init__(self, interval: float = 1.0, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep):
+        self.interval, self.clock, self.sleep = interval, clock, sleep
+        self._last: dict[str, float] = {}
+        self._scheduled: set[str] = set()
+
+    async def wait(self, key: str) -> None:
+        last = self._last.get(key)
+        if last is not None:
+            delay = last + self.interval - self.clock()
+            if delay > 0:
+                await self.sleep(delay)
+        self._last[key] = self.clock()
+
+    def schedule(self, key: str, job: Callable[[], Awaitable[Any]]) -> Optional["asyncio.Future"]:
+        if key in self._scheduled:
+            return None
+        self._scheduled.add(key)
+
+        async def runner() -> None:
+            try:
+                await self.wait(key)
+            finally:
+                self._scheduled.discard(key)
+            await job()
+
+        return asyncio.ensure_future(runner())
+
+
+IMMEDIATE = Throttle(interval=0.0)
+
+
 def render_record(rec: dict, **kw: Any):
     """Render a stored surface as it should currently look (frozen cards keep their footer)."""
     if rec.get("frozen"):
@@ -306,7 +348,7 @@ async def refresh(store: SurfaceStore, key: str, rec: dict, slack: SlackOps) -> 
     rendered = render_record(rec)
     if not rec.get("frozen"):
         rec["inputs"], rec["buttons"] = rendered.inputs, rendered.buttons
-    rec["tabs"] = rendered.tabs
+    rec["tabs"], rec["live"] = rendered.tabs, rendered.live
     store.put(key, rec)
     if rec.get("ts"):
         await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
@@ -318,12 +360,15 @@ def _state_values(body: dict) -> dict:
 
 async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps,
                        inject: Callable[[str, str], bool],
-                       authorize: Callable[[dict, str], Optional[str]]) -> str:
+                       authorize: Callable[[dict, str], Optional[str]],
+                       throttle: Optional[Throttle] = None) -> str:
     """Everything after ``ack()``. Returns a short outcome code (tests and logs)."""
     channel, ts, thread_ts, user_id = _origin(body)
     action_id = str(action.get("action_id") or "")
     if action_id.startswith(TAB_ACTION):
         return await _handle_tab(body, action, store=store, slack=slack)
+    if action_id.startswith(INPUT_ACTION):
+        return await _handle_input(body, action, store=store, slack=slack, throttle=throttle or IMMEDIATE)
     if not action_id.startswith(BUTTON_ACTION):
         return "ignored"  # input elements send nothing on their own; stray selects just ack
     found = store.find_by_message(channel, ts)
@@ -420,3 +465,38 @@ async def _handle_tab(body: dict, action: dict, *, store: SurfaceStore, slack: S
     rec.setdefault("ui", {}).setdefault("tabs", {})[inst] = int(index)
     await refresh(store, key, rec, slack)
     return "tab_switched"
+
+
+async def _handle_input(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps, throttle: Throttle) -> str:
+    """An input changed (``dispatch_action``): fold the new values into the data model and, when
+    other components depend on them, schedule a throttled local re-render. No agent turn."""
+    channel, ts, _thread_ts, _user = _origin(body)
+    found = store.find_by_message(channel, ts)
+    if found is None:
+        return "ignored"
+    key, rec = found
+    block_id = str(action.get("block_id") or "")
+    ui = rec.get("ui") or {}
+    if rec.get("frozen") or (block_id not in (rec.get("live") or []) and not ui.get("checkErrors")):
+        return "ignored"
+    apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, _state_values(body))
+    store.put(key, rec)
+
+    async def job() -> None:
+        latest = store.get(key)
+        if not latest or latest.get("frozen"):
+            return
+        shown = (latest.get("ui") or {}).get("checkErrors")
+        if shown:  # re-validate only what is already flagged, so errors clear as the user fixes them
+            fresh = render_surface(latest, validate=True).check_failures
+            still = {inst: fresh[inst]["failures"] for inst in shown if inst in fresh}
+            if still:
+                latest["ui"]["checkErrors"] = still
+            else:
+                latest["ui"].pop("checkErrors", None)
+        await refresh(store, key, latest, slack)
+
+    task = throttle.schedule(key, job)
+    if task is not None and throttle is IMMEDIATE:
+        await task
+    return "live_update" if task is not None else "coalesced"

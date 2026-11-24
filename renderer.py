@@ -111,6 +111,8 @@ class Rendered:
     check_failures: dict[str, dict] = field(default_factory=dict)
     # tab bar action_id -> {"inst": Tabs instance id, "index": tab index (None for a select)}
     tabs: dict[str, dict] = field(default_factory=dict)
+    # block_ids of inputs that dispatch on change because other components depend on their value
+    live: list[str] = field(default_factory=list)
 
 
 # --- data model and dynamic values (see functions.py) -------------------------------
@@ -221,6 +223,9 @@ class _Renderer:
         self.check_errors = ui.get("checkErrors") if isinstance(ui.get("checkErrors"), dict) else {}
         self.check_failures: dict[str, dict] = {}
         self.tabs: dict[str, dict] = {}
+        self._input_blocks: dict[str, tuple[Block, str]] = {}
+        self._live_insts: set[str] = set()
+        self.live: list[str] = []
         self.blocks: list[Block] = []
         self.inputs: dict[str, dict[str, str]] = {}
         self.buttons: dict[str, dict[str, str]] = {}
@@ -251,6 +256,7 @@ class _Renderer:
             if root != "root":
                 self.warnings.append("no 'root' component; rendered the first component instead")
             self.node(root, Ctx(), 0, set())
+        self._mark_live()
         self._merge_actions()
         self._enforce_limits()
         if not self.blocks:
@@ -258,7 +264,7 @@ class _Renderer:
         joined = " · ".join(" ".join(x.split()) for x in self.fallback if x and x.strip())
         text = clip(joined or "A2UI card", MAX_FALLBACK_TEXT)
         return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings, list(self.ev.errors),
-                        check_failures=self.check_failures, tabs=self.tabs)
+                        check_failures=self.check_failures, tabs=self.tabs, live=self.live)
 
     def children_of(self, comp: dict, ctx: Ctx) -> list[tuple[str, Ctx]]:
         kids = comp.get("children")
@@ -331,6 +337,16 @@ class _Renderer:
 
     def _str(self, value: Any, ctx: Ctx) -> str:
         return to_text(self.ev.resolve(value, ctx))
+
+    def _own(self, value: Any, ctx: Ctx) -> Any:
+        """Resolve an input's own value binding without counting it as a dependency: an input
+        reading its own path must not make itself "live"."""
+        before = set(self.ev.reads)
+        out = self.ev.resolve(value, ctx)
+        if isinstance(value, dict) and isinstance(value.get("@path"), str):
+            own = join_path(ctx.path, value["@path"])
+            self.ev.reads = before | (self.ev.reads - {own})
+        return out
 
     def _a11y(self, comp: dict, ctx: Ctx) -> dict:
         """``@accessibility`` resolved: ``label`` / ``description`` strings and ``hidden``."""
@@ -559,6 +575,7 @@ class _Renderer:
                                              "component": str(comp.get("id")), "scope": ctx.path}
         shown = (self.check_errors or {}).get(inst)
         if shown:
+            self._live_insts.add(inst)  # re-validate while the user fixes it
             icon = {"warning": "⚠️", "info": "ℹ️"}
             text = "\n".join(f"{icon.get(f.get('severity'), '❗')} {esc(str(f.get('message') or 'Invalid value'))}"
                              for f in shown)
@@ -586,6 +603,7 @@ class _Renderer:
         if a11y["description"]:
             block["hint"] = _pt(a11y["description"], MAX_INPUT_LABEL)
         self.blocks.append(block)
+        self._input_blocks[block_id] = (block, inst)
         path = self._value_path(comp, ctx, path_key)
         if path:
             self.inputs[block_id] = {"action_id": element["action_id"], "path": path, "kind": kind}
@@ -593,7 +611,7 @@ class _Renderer:
 
     def c_TextField(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or cid
-        value = self.ev.resolve(comp.get("value", comp.get("text")), ctx)
+        value = self._own(comp.get("value", comp.get("text")), ctx)
         variant = comp.get("variant") or comp.get("textFieldType") or "shortText"
         self.fallback.append(plain(label))
         if variant == "number":
@@ -616,7 +634,7 @@ class _Renderer:
 
     def c_CheckBox(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or cid
-        checked = to_bool(self.ev.resolve(comp.get("value"), ctx))
+        checked = to_bool(self._own(comp.get("value"), ctx))
         option = {"text": _pt(label), "value": "true"}
         el: Block = {"type": "checkboxes", "options": [option]}
         if checked:
@@ -632,6 +650,7 @@ class _Renderer:
         block_id = self._uid(_safe_id(BLOCK_PREFIX, inst))
         el["action_id"] = _safe_id(INPUT_ACTION, inst)
         self.blocks.append({"type": "actions", "block_id": block_id, "elements": [el]})
+        self._input_blocks[block_id] = (self.blocks[-1], inst)
         path = self._value_path(comp, ctx)
         if path:
             self.inputs[block_id] = {"action_id": el["action_id"], "path": path, "kind": "bool"}
@@ -641,7 +660,7 @@ class _Renderer:
         label = self._str(comp.get("label") or comp.get("description"), ctx) or "Choose"
         multi = comp.get("variant") == "multipleSelection" or (
             isinstance(comp.get("maxAllowedSelections"), int) and comp["maxAllowedSelections"] != 1)
-        selected = self.ev.resolve(comp.get("value", comp.get("selections")), ctx)
+        selected = self._own(comp.get("value", comp.get("selections")), ctx)
         selected = [to_text(s) for s in selected] if isinstance(selected, list) else (
             [to_text(selected)] if selected not in (None, "") else [])
         options, seen = [], set()
@@ -683,7 +702,7 @@ class _Renderer:
 
     def c_Slider(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or cid
-        value = self.ev.resolve(comp.get("value"), ctx)
+        value = self._own(comp.get("value"), ctx)
         el: Block = {"type": "number_input", "is_decimal_allowed": True}
         for key, slack in (("min", "min_value"), ("max", "max_value"), ("minValue", "min_value"), ("maxValue", "max_value")):
             if isinstance(comp.get(key), (int, float)):
@@ -696,7 +715,7 @@ class _Renderer:
 
     def c_DateTimeInput(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or "Date/time"
-        value = to_text(self.ev.resolve(comp.get("value"), ctx))
+        value = to_text(self._own(comp.get("value"), ctx))
         date, time_ = comp.get("enableDate", True) is not False, comp.get("enableTime") is True
         el: Block
         if date and time_:
@@ -759,6 +778,30 @@ class _Renderer:
         self.blocks.append(block)
 
     # post-processing ---------------------------------------------------------------
+    def _mark_live(self) -> None:
+        """Renderer-local live bindings: an input whose bound path another rendered component reads
+        (a formatString, a label, a check being fixed) gets ``dispatch_action`` so a change re-renders
+        the card locally, without an agent turn."""
+        if not self.interactive:
+            return
+        deps = self.ev.reads
+
+        def related(path: str) -> bool:
+            p = path.rstrip("/")
+            return any(r == path or r.startswith(p + "/") or path.startswith(r.rstrip("/") + "/") for r in deps)
+
+        for block_id, info in self.inputs.items():
+            block, inst = self._input_blocks.get(block_id, (None, ""))
+            if block is None or not (related(info["path"]) or inst in self._live_insts):
+                continue
+            self.live.append(block_id)
+            if block.get("type") == "input":
+                block["dispatch_action"] = True
+                element = block.get("element") or {}
+                if element.get("type") in ("plain_text_input", "number_input", "email_text_input", "url_text_input"):
+                    element["dispatch_action_config"] = {"trigger_actions_on": ["on_enter_pressed"]}
+
+
     def _merge_actions(self) -> None:
         merged: list[Block] = []
         for block in self.blocks:
