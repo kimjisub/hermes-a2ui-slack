@@ -9,4 +9,5 @@ kind: standalone
 requires_hermes: ">=0.23.0"
 provides_tools:
   - a2ui_render
+  - a2ui_capabilities
 provides_hooks: []

@@ -29,12 +29,13 @@ import types
 from pathlib import Path
 from typing import Any, Optional
 
-from . import _compat, core
+from . import _compat, catalog, core
 from .renderer import ACTION_PREFIX
 
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "a2ui_render"
+CAPS_TOOL_NAME = "a2ui_capabilities"
 TOOLSET = "a2ui"
 SLACK_TIMEOUT_S = 30
 
@@ -74,6 +75,22 @@ TOOL_SCHEMA = {
         },
         "required": ["messages"],
     },
+}
+
+
+CAPS_TOOL_SCHEMA = {
+    "name": CAPS_TOOL_NAME,
+    "description": ("Return this Slack renderer's A2UI v1.0 capabilities: supported catalog ids, the Slack catalog "
+                    "definition (Table component; notify / copyText / getDataModel functions) and Slack limits. "
+                    "Call once before building complex cards."),
+    "parameters": {"type": "object", "properties": {}},
+}
+
+CAPABILITY_NOTES = {
+    "components": "basic catalog: all 18 components; Slack catalog: Table",
+    "limits": "50 blocks per card, 75-char button labels, 3000-char text sections, 100 select options, "
+              "one table per message (100 rows x 20 columns)",
+    "inputs": "input values reach the agent with a button press (in the action context or sendDataModel)",
 }
 
 
@@ -159,17 +176,38 @@ def handle_tool(args: dict, **_kw: Any) -> str:
         pass
     try:
         messages = core.parse_messages(args.get("messages"))
-        work, notes = core.plan_messages(STORE, session, messages)
+        plan = core.plan_messages(STORE, session, messages)
     except (ValueError, TypeError) as exc:
         return _err(f"invalid A2UI payload: {exc}")
-    future = asyncio.run_coroutine_threadsafe(core.commit(STORE, session, work, _slack_ops(session.team_id)), loop)
+    future = asyncio.run_coroutine_threadsafe(core.commit(STORE, session, plan.work, _slack_ops(session.team_id)), loop)
     try:
         results = future.result(timeout=SLACK_TIMEOUT_S)
     except Exception as exc:
         future.cancel()
         return _err(f"Slack rejected the card: {_slack_error(exc)}",
                     hint="fix the components (Block Kit limits) and call again; nothing else changed")
-    return json.dumps({"ok": True, "surfaces": results, **({"notes": notes} if notes else {})}, ensure_ascii=False)
+    return json.dumps(tool_result(plan, results), ensure_ascii=False)
+
+
+def tool_result(plan: "core.Plan", results: list[dict]) -> dict:
+    """The tool's JSON reply: applied surfaces, then renderer -> agent ``error`` messages."""
+    errors = list(plan.errors)
+    for item in results:
+        errors += item.pop("errors", [])
+    out: dict[str, Any] = {"ok": not errors, "surfaces": results}
+    if errors:
+        out["errors"] = errors
+        out["hint"] = "Envelopes with errors were skipped or rendered best-effort; fix them and send again."
+    if plan.notes:
+        out["notes"] = plan.notes
+    return out
+
+
+def handle_capabilities(_args: dict, **_kw: Any) -> str:
+    """``a2ui_capabilities``: what this renderer supports (A2UI ``a2uiRendererCapabilities``)."""
+    return json.dumps({"a2uiRendererCapabilities": catalog.renderer_capabilities(),
+                       "surface": "slack-block-kit",
+                       "notes": CAPABILITY_NOTES}, ensure_ascii=False)
 
 
 # --- clicks ---------------------------------------------------------------------------
@@ -227,5 +265,8 @@ def register(ctx: Any) -> None:
     ctx.register_tool(name=TOOL_NAME, toolset=TOOLSET, schema=TOOL_SCHEMA, handler=handle_tool,
                       check_fn=lambda: _rt.app is not None, description="Render an A2UI card in this Slack thread",
                       emoji="🧩")
+    ctx.register_tool(name=CAPS_TOOL_NAME, toolset=TOOLSET, schema=CAPS_TOOL_SCHEMA, handler=handle_capabilities,
+                      check_fn=lambda: _rt.app is not None,
+                      description="Describe the A2UI catalogs and Slack limits of this renderer", emoji="🧩")
     ctx.register_slack_action_handler(re.compile("^" + re.escape(ACTION_PREFIX)), _on_action)
     ctx.register_platform_handler("slack", _wire)

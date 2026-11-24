@@ -12,11 +12,14 @@ import os
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from .renderer import BUTTON_ACTION, apply_state_values, clip, esc, plain, render_surface, resolve_action
+from . import catalog as _catalog
+from . import validate
+from .functions import set_path
+from .renderer import BUTTON_ACTION, apply_state_values, clip, esc, plain, render_surface, resolve_action_ex
 
 MAX_COMPONENTS = 300
 MAX_PAYLOAD_CHARS = 100_000
@@ -123,64 +126,97 @@ def parse_messages(raw: Any) -> list[dict]:
     return out
 
 
-def _merge_components(existing: list, incoming: Any) -> list:
-    if not isinstance(incoming, list):
-        raise ValueError("components must be a list")
+def _merge_components(existing: list, incoming: list) -> list:
     by_id = {str(c["id"]): c for c in existing if isinstance(c, dict) and "id" in c}
     for comp in incoming:
-        if not isinstance(comp, dict) or comp.get("id") in (None, ""):
-            raise ValueError("every component needs an id")
-        by_id[str(comp["id"])] = comp
-    if len(by_id) > MAX_COMPONENTS:
-        raise ValueError(f"too many components ({len(by_id)} > {MAX_COMPONENTS})")
+        if isinstance(comp, dict) and comp.get("id") not in (None, ""):
+            by_id[str(comp["id"])] = comp
     return list(by_id.values())
 
 
-def plan_messages(store: SurfaceStore, session: Session, messages: list[dict]) -> tuple[dict, list[str]]:
-    """Apply envelopes to in-memory copies of this session's records. Returns
-    ``({key: record | None}, notes)`` — ``None`` means delete — without touching Slack or the file."""
-    from .renderer import set_path
-    work: dict[str, Optional[dict]] = {}
-    notes: list[str] = []
+@dataclass
+class Plan:
+    """What one tool call does: final record per touched surface (``None`` = delete) + feedback."""
+    work: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
+    errors: list = field(default_factory=list)   # renderer_to_agent ``error`` envelopes
+
+
+def plan_messages(store: SurfaceStore, session: Session, messages: list[dict]) -> Plan:
+    """Apply envelopes to in-memory copies of this session's records, without touching Slack or the
+    file. An invalid envelope is skipped and reported (``Plan.errors``); the others still apply.
+
+    ``deleteSurface`` followed by ``createSurface`` for the same id in one call edits the existing
+    Slack message in place instead of posting a new one."""
+    plan = Plan()
+    deleted: dict[str, dict] = {}
     for msg in messages:
         kind, body = msg["kind"], msg["body"]
         sid = str(body["surfaceId"]).strip()
         key = surface_key(session.session_key, sid)
         if msg["version"] and msg["version"] != "1.0":
-            notes.append(f"{sid}: version {msg['version']!r} treated as 1.0")
-        rec = work[key] if key in work else store.get(key)
+            plan.notes.append(f"{sid}: version {msg['version']!r} treated as 1.0")
+        rec = plan.work[key] if key in plan.work else store.get(key)
+        err = lambda code, text, path=None: plan.errors.append(validate.error(code, sid, text, path))  # noqa: E731
         if kind == "createSurface":
-            if body.get("theme") is not None:
-                notes.append(f"{sid}: 'theme' is not part of v1.0 and was ignored")
             if rec is not None:
-                notes.append(f"{sid}: surface already existed; replaced in place")
+                err("INTEGRITY_ERROR", f"surface {sid} already exists; send deleteSurface first "
+                                       "(delete + create in one call edits the card in place)")
+                continue
+            if body.get("theme") is not None:
+                err("VALIDATION_FAILED", "'theme' is not part of A2UI v1.0 and was ignored", "/theme")
+            catalog_id = body.get("catalogId")
+            if not catalog_id:
+                catalog_id = _catalog.BASIC_CATALOG_ID
+                plan.notes.append(f"{sid}: no catalogId; using the basic catalog")
+            elif catalog_id not in _catalog.DEFAULT_CATALOGS:
+                err("CATALOG_NOT_FOUND", f"unknown catalog {catalog_id}; basic-catalog components still render")
+            comps = body.get("components") or []
+            errs = validate.validate_components(comps, surface_id=sid, surface_catalog=catalog_id)
+            plan.errors += errs
+            merged = _merge_components([], comps if isinstance(comps, list) else [])
+            if len(merged) > MAX_COMPONENTS:
+                err("VALIDATION_FAILED", f"too many components ({len(merged)} > {MAX_COMPONENTS})", "/components")
+                continue
+            prev = deleted.get(key) or {}
             rec = {
-                "surfaceId": sid, "session_key": session.session_key, "channel": (rec or {}).get("channel") or session.chat_id,
-                "thread_ts": (rec or {}).get("thread_ts") or session.thread_id, "ts": (rec or {}).get("ts"),
-                "team_id": session.team_id, "catalogId": body.get("catalogId") or "",
+                "surfaceId": sid, "session_key": session.session_key, "channel": prev.get("channel") or session.chat_id,
+                "thread_ts": prev.get("thread_ts") or session.thread_id, "ts": prev.get("ts"),
+                "team_id": session.team_id, "catalogId": catalog_id,
                 "sendDataModel": bool(body.get("sendDataModel")),
-                "components": _merge_components([], body.get("components") or []),
+                "components": merged,
                 "dataModel": body.get("dataModel") if isinstance(body.get("dataModel"), dict) else {},
                 "authority": {"requester_id": session.actor_id, "requester_name": session.actor_name or session.actor_id,
                               "chat_type": session.chat_type, "approvers": []},
                 "frozen": False,
             }
         elif rec is None:
-            raise ValueError(f"{sid}: {kind} before createSurface (or the surface belongs to another conversation)")
+            err("INTEGRITY_ERROR", f"surface {sid} does not exist in this conversation; send createSurface first")
+            continue
         elif kind == "updateComponents":
-            rec = dict(rec, components=_merge_components(rec.get("components") or [], body.get("components")), frozen=False)
+            comps = body.get("components")
+            if not isinstance(comps, list) or not comps:
+                err("VALIDATION_FAILED", "updateComponents needs a non-empty components list", "/components")
+                continue
+            plan.errors += validate.validate_components(comps, surface_id=sid, surface_catalog=rec.get("catalogId")
+                                                        or _catalog.BASIC_CATALOG_ID, existing=rec.get("components") or [])
+            merged = _merge_components(rec.get("components") or [], comps)
+            if len(merged) > MAX_COMPONENTS:
+                err("VALIDATION_FAILED", f"too many components ({len(merged)} > {MAX_COMPONENTS})", "/components")
+                continue
+            rec = dict(rec, components=merged, frozen=False)
         elif kind == "updateDataModel":
             if "value" not in body:
-                raise ValueError(f"{sid}: updateDataModel needs 'value'")
+                err("VALIDATION_FAILED", "updateDataModel needs 'value' (null deletes)", "/value")
+                continue
             model = json.loads(json.dumps(rec.get("dataModel") or {}))
             model = set_path(model, str(body.get("path") or "/"), body["value"])
             rec = dict(rec, dataModel=model if isinstance(model, dict) else {}, frozen=False)
         elif kind == "deleteSurface":
+            deleted[key] = rec
             rec = None
-            if store.get(key) is None and key not in work:
-                notes.append(f"{sid}: nothing to delete")
-        work[key] = rec
-    return work, notes
+        plan.work[key] = rec
+    return plan
 
 
 SlackCall = Callable[..., Awaitable[dict]]
@@ -219,8 +255,20 @@ async def commit(store: SurfaceStore, session: Session, work: dict, slack: Slack
         store.put(key, rec)
         results.append({"surfaceId": rec["surfaceId"], "op": op, "blocks": len(rendered.blocks),
                         "buttons": len(rendered.buttons), "inputs": len(rendered.inputs),
-                        **({"warnings": rendered.warnings} if rendered.warnings else {})})
+                        **({"warnings": rendered.warnings} if rendered.warnings else {}),
+                        **({"errors": render_errors(rec["surfaceId"], rendered.errors)} if rendered.errors else {})})
     return results
+
+
+def render_errors(surface_id: str, errors: list[dict]) -> list[dict]:
+    """Renderer evaluation errors (``{"code", "message"}``) as ``renderer_to_agent`` envelopes."""
+    return [validate.error(e.get("code") or "EXPRESSION_ERROR", surface_id, e.get("message") or "") for e in errors]
+
+
+def error_message(errors: list[dict]) -> str:
+    """The injected text for renderer -> agent ``error`` messages raised outside a tool call."""
+    lines = ["[A2UI error] " + json.dumps(e, ensure_ascii=False, separators=(",", ":")) for e in errors]
+    return clip("\n".join(lines), MAX_INJECT_CHARS)
 
 
 # --- click: Slack block_actions -> agent turn ----------------------------------------
@@ -274,7 +322,14 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
     component_id = str(value.get("c") or (rec.get("buttons") or {}).get(action_id, {}).get("component") or "")
     scope = str(value.get("p") or (rec.get("buttons") or {}).get(action_id, {}).get("scope") or "")
     apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, (body.get("state") or {}).get("values") or {})
-    a2ui_action = resolve_action(rec, component_id, scope)
+    a2ui_action, action_errors = resolve_action_ex(rec, component_id, scope)
+    if action_errors:
+        # Action pipeline failure: dispatch nothing, report the error (A2UI v1.0 "Failure Propagation").
+        store.put(key, rec)
+        inject(rec.get("session_key") or "", error_message(render_errors(rec["surfaceId"], action_errors)))
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text="This button could not run: " + "; ".join(e["message"] for e in action_errors)[:500])
+        return "action_error"
     if a2ui_action is None:
         store.put(key, rec)  # keep typed input; a link button has no agent event
         return "no_event"

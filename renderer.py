@@ -58,6 +58,10 @@ MAX_INLINE_CHOICES = 10
 MAX_INPUT_LABEL = 2000
 MAX_FALLBACK_TEXT = 3000
 MAX_DEPTH = 24
+MAX_TABLES = 1          # Slack renders at most one table block per message
+MAX_TABLE_ROWS = 100
+MAX_TABLE_COLUMNS = 20
+MAX_TABLE_CHARS = 10_000
 
 ACTION_PREFIX = "a2ui:"
 BUTTON_ACTION = ACTION_PREFIX + "btn:"
@@ -83,6 +87,7 @@ _ICONS = {
     "location_on": "📍", "place": "📍", "attach_file": "📎", "shopping_cart": "🛒", "link": "🔗",
     "remove": "➖", "money": "💰", "attach_money": "💰",
 }
+_LEGACY_COMPONENTS = {"MultipleChoice"}  # v0.8 names still accepted
 _TEXT_HEADING = {"h1", "h2"}
 _TEXT_SUBHEADING = {"h3", "h4", "h5", "h6"}
 
@@ -186,7 +191,7 @@ def _safe_id(prefix: str, raw: str) -> str:
 # --- renderer -----------------------------------------------------------------------
 
 class _Renderer:
-    def __init__(self, surface: dict, interactive: bool):
+    def __init__(self, surface: dict, interactive: bool, mode: str = "message", safe: bool = False):
         self.surface_id = str(surface.get("surfaceId") or "surface")
         comps = surface.get("components") or []
         if isinstance(comps, dict):
@@ -200,6 +205,9 @@ class _Renderer:
         self.catalog_id = str(surface.get("catalogId") or _catalog.BASIC_CATALOG_ID)
         self.ev = Evaluator(self.model, catalog_id=self.catalog_id)
         self.interactive = interactive
+        self.mode = mode          # "message" or "modal" (views cannot use every message block)
+        self.safe = safe          # conservative output (retry after Slack rejected rich blocks)
+        self._tables = 0
         self.blocks: list[Block] = []
         self.inputs: dict[str, dict[str, str]] = {}
         self.buttons: dict[str, dict[str, str]] = {}
@@ -276,7 +284,7 @@ class _Renderer:
         if isinstance(comp.get("component"), dict):  # v0.8 {"Text": {...}}
             kind, props = next(iter(comp["component"].items()), ("", {}))
             comp = {**(props if isinstance(props, dict) else {}), "id": comp_id}
-        handler = getattr(self, f"c_{kind}", None)
+        handler = self._handler(comp, kind, comp_id)
         if handler is None:
             self.warnings.append(f"unsupported component {kind!r} ({comp_id})")
             self._context(f"⚠️ unsupported component: `{esc(kind or '?')}` ({esc(comp_id)})")
@@ -286,6 +294,23 @@ class _Renderer:
         except Exception as exc:  # degrade, never raise
             self.warnings.append(f"{kind} {comp_id}: {type(exc).__name__}: {exc}")
             self._context(f"⚠️ `{esc(comp_id)}` failed to render")
+
+    def _handler(self, comp: dict, kind: str, comp_id: str):
+        """Resolve the component type through its catalog (``@catalogId``, else the surface default).
+
+        Unknown catalogs degrade gracefully: a type the basic catalog also defines renders with the
+        basic mapping (the validator reports ``CATALOG_NOT_FOUND`` to the agent)."""
+        cat_id = str(comp.get("@catalogId") or self.catalog_id)
+        cat = _catalog.DEFAULT_CATALOGS.get(cat_id)
+        if cat is not None and kind in cat.components:
+            prefix = "s_" if cat_id == _catalog.SLACK_CATALOG_ID else "c_"
+            return getattr(self, prefix + kind, None)
+        if kind in _LEGACY_COMPONENTS:
+            return getattr(self, "c_" + kind, None)
+        if cat is None and kind in _catalog.BASIC.components:
+            self.warnings.append(f"{comp_id}: unknown catalog {cat_id}; rendered as basic {kind}")
+            return getattr(self, "c_" + kind, None)
+        return None
 
     def _context(self, mrkdwn: str) -> None:
         self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(mrkdwn, MAX_SECTION_TEXT)}]})
@@ -619,6 +644,52 @@ class _Renderer:
         self.fallback.append(plain(label))
         self._input(cid, comp, ctx, label, el, kind, readonly_text=value)
 
+    # Slack catalog --------------------------------------------------------------------
+    def s_Table(self, cid, comp, ctx, depth, stack):
+        """Slack catalog ``Table`` -> one native ``table`` block (header row + data rows)."""
+        columns = [c for c in comp.get("columns") or [] if isinstance(c, dict)][:MAX_TABLE_COLUMNS]
+        rows = self.ev.resolve(comp.get("rows"), ctx)
+        rows = rows if isinstance(rows, list) else []
+        header = [plain(self._str(c.get("label"), ctx)) for c in columns]
+        body = []
+        for row in rows[: MAX_TABLE_ROWS - 1]:
+            if isinstance(row, dict):
+                body.append([to_text(row.get(str(c.get("key") or ""))) for c in columns])
+            elif isinstance(row, list):
+                body.append([to_text(v) for v in row[: len(columns) or MAX_TABLE_COLUMNS]])
+        if len(rows) > MAX_TABLE_ROWS - 1:
+            self.warnings.append(f"{cid}: table cut to {MAX_TABLE_ROWS - 1} rows")
+        self._fallback(comp, ctx, " | ".join(header))
+        aligns = [str(c.get("align") or "left") for c in columns]
+        self._table(header, body, aligns)
+
+    def _table(self, header: list[str], body: list[list[str]], aligns: list[str]) -> None:
+        width = max([len(header)] + [len(r) for r in body] or [0])
+        if width == 0:
+            return
+        grid = [header + [""] * (width - len(header))] + [r + [""] * (width - len(r)) for r in body]
+        chars = sum(len(c) for r in grid for c in r)
+        if self.mode != "message" or self.safe or self._tables >= MAX_TABLES or chars > MAX_TABLE_CHARS:
+            # Fallback: a monospace grid (modals and repeated tables cannot use the table block).
+            widths = [min(30, max(len(r[i]) for r in grid)) for i in range(width)]
+            lines = [" | ".join(clip(r[i], 30).ljust(widths[i]) for i in range(width)).rstrip() for r in grid]
+            lines.insert(1, "-+-".join("-" * w for w in widths))
+            self.blocks.extend(_section("```\n" + "\n".join(lines) + "\n```"))
+            return
+        self._tables += 1
+
+        def cell(text: str, bold: bool = False) -> dict:
+            if bold:
+                return {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
+                    {"type": "text", "text": text or " ", "style": {"bold": True}}]}]}
+            return {"type": "raw_text", "text": text or " "}
+
+        block: Block = {"type": "table", "rows": [[cell(t, bold=bool(header)) for t in grid[0]]] +
+                        [[cell(t) for t in r] for r in grid[1:]]}
+        if any(a != "left" for a in aligns):
+            block["column_settings"] = [{"align": a if a in ("left", "center", "right") else "left"} for a in aligns]
+        self.blocks.append(block)
+
     # post-processing ---------------------------------------------------------------
     def _merge_actions(self) -> None:
         merged: list[Block] = []
@@ -671,11 +742,12 @@ class _Renderer:
         self.blocks = keep
 
 
-def render_surface(surface: dict, *, interactive: bool = True, footer: Optional[str] = None) -> Rendered:
+def render_surface(surface: dict, *, interactive: bool = True, footer: Optional[str] = None,
+                   safe: bool = False) -> Rendered:
     """Render one A2UI surface. ``interactive=False`` drops buttons and shows inputs as text
     (a card whose answer is in flight). ``footer`` (mrkdwn) is appended as a context line."""
     try:
-        rendered = _Renderer(surface if isinstance(surface, dict) else {}, interactive).run()
+        rendered = _Renderer(surface if isinstance(surface, dict) else {}, interactive, safe=safe).run()
     except Exception as exc:  # pragma: no cover - last-resort degrade
         rendered = Rendered([{"type": "section", "text": {"type": "mrkdwn", "text": "⚠️ Could not render this A2UI card"}}],
                             "A2UI card", warnings=[f"render failed: {exc}"])
@@ -734,12 +806,21 @@ def apply_state_values(model: dict, inputs: dict[str, dict[str, str]], state_val
 def resolve_action(surface: dict, component_id: str, scope: str = "") -> Optional[dict]:
     """The A2UI ``action`` (renderer -> agent) a click on *component_id* produces, bindings
     resolved against the surface's current data model; ``None`` if it has no event action."""
+    return resolve_action_ex(surface, component_id, scope)[0]
+
+
+def find_component(surface: dict, component_id: str) -> Optional[dict]:
     comps = surface.get("components") or []
     if isinstance(comps, dict):
         comps = [dict(v, id=k) for k, v in comps.items() if isinstance(v, dict)]
-    comp = next((c for c in comps if isinstance(c, dict) and str(c.get("id")) == component_id), None)
+    return next((c for c in comps if isinstance(c, dict) and str(c.get("id")) == component_id), None)
+
+
+def resolve_action_ex(surface: dict, component_id: str, scope: str = "") -> tuple[Optional[dict], list[dict]]:
+    """:func:`resolve_action` plus the evaluation errors (``EXPRESSION_ERROR``) it hit."""
+    comp = find_component(surface, component_id)
     if comp is None:
-        return None
+        return None, []
     action = comp.get("action") or {}
     event = action.get("event") if isinstance(action, dict) else None
     if not isinstance(event, dict) and isinstance(action, dict) and action.get("name"):  # v0.8 {name, context[]}
@@ -747,7 +828,7 @@ def resolve_action(surface: dict, component_id: str, scope: str = "") -> Optiona
         event = {"name": action["name"], "context": {
             i.get("key"): i.get("value") for i in ctx_list if isinstance(i, dict) and i.get("key")}}
     if not isinstance(event, dict) or not event.get("name"):
-        return None
+        return None, []
     ctx = Ctx(scope or "")
     ev = Evaluator(surface.get("dataModel") or {}, catalog_id=str(surface.get("catalogId") or _catalog.BASIC_CATALOG_ID),
                    user_activation=True)
@@ -756,7 +837,7 @@ def resolve_action(surface: dict, component_id: str, scope: str = "") -> Optiona
            "context": ev.resolve(event.get("context") or {}, ctx)}
     if event.get("userMessage") is not None:
         out["userMessage"] = to_text(ev.resolve(event.get("userMessage"), ctx))
-    return out
+    return out, list(ev.errors)
 
 
 def block_kit_builder_url(blocks: list[Block]) -> str:

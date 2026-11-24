@@ -56,8 +56,8 @@ def store(core, tmp_path):
 
 def create(core, store, slack, name="deploy_approval", sess=None):
     sess = sess or session(core)
-    work, notes = core.plan_messages(store, sess, core.parse_messages(example(name)))
-    return run(core.commit(store, sess, work, slack.ops(core))), notes
+    plan = core.plan_messages(store, sess, core.parse_messages(example(name)))
+    return run(core.commit(store, sess, plan.work, slack.ops(core))), plan
 
 
 def click_body(rec_ts, action_id, user="UREQUESTER", values=None, label="Approve"):
@@ -90,16 +90,19 @@ def test_parse_messages_rejects(core, bad, msg):
         core.parse_messages(bad)
 
 
-def test_update_before_create_is_refused(core, store):
-    with pytest.raises(ValueError, match="before createSurface"):
-        core.plan_messages(store, session(core), core.parse_messages(
-            [{"version": "1.0", "updateDataModel": {"surfaceId": "nope", "value": 1}}]))
+def test_update_before_create_is_an_integrity_error(core, store):
+    plan = core.plan_messages(store, session(core), core.parse_messages(
+        [{"version": "1.0", "updateDataModel": {"surfaceId": "nope", "value": 1}}]))
+    assert plan.work == {}
+    assert plan.errors == [{"version": "1.0", "error": {
+        "code": "INTEGRITY_ERROR", "surfaceId": "nope",
+        "message": "surface nope does not exist in this conversation; send createSurface first"}}]
 
 
 def test_create_posts_into_current_thread_and_records_state(core, store):
     slack = FakeSlack()
-    results, notes = create(core, store, slack)
-    assert notes == []
+    results, plan = create(core, store, slack)
+    assert plan.notes == [] and plan.errors == []
     kind, channel, thread_ts, text, blocks = slack.calls[0]
     assert (kind, channel, thread_ts) == ("post", "C1", "1699.0001")
     assert text and blocks[0]["type"] == "header"
@@ -120,7 +123,7 @@ def test_update_components_and_data_model_edit_same_message(core, store):
         {"version": "1.0", "updateComponents": {"surfaceId": "deploy_approval_42", "components": [
             {"id": "head", "component": "Text", "text": "# ✅ Approved"}]}},
     ])
-    work, _ = core.plan_messages(store, sess, msgs)
+    work = core.plan_messages(store, sess, msgs).work
     results = run(core.commit(store, sess, work, slack.ops(core)))
     assert results[0]["op"] == "updated"
     kind, channel, ts, text, blocks = slack.calls[-1]
@@ -133,18 +136,18 @@ def test_same_surface_id_in_other_thread_is_separate(core, store):
     slack = FakeSlack()
     create(core, store, slack)
     other = session(core, thread_id="1800.0001", session_key="agent:main:slack:group:C1:1800.0001")
-    with pytest.raises(ValueError, match="another conversation"):
-        core.plan_messages(store, other, core.parse_messages(
-            [{"version": "1.0", "deleteSurface": {"surfaceId": "deploy_approval_42"}} ,
-             {"version": "1.0", "updateDataModel": {"surfaceId": "deploy_approval_42", "value": {}}}]))
+    plan = core.plan_messages(store, other, core.parse_messages(
+        [{"version": "1.0", "deleteSurface": {"surfaceId": "deploy_approval_42"}},
+         {"version": "1.0", "updateDataModel": {"surfaceId": "deploy_approval_42", "value": {}}}]))
+    assert plan.work == {} and [e["error"]["code"] for e in plan.errors] == ["INTEGRITY_ERROR"] * 2
 
 
 def test_delete_strikes_card_and_forgets_it(core, store):
     slack = FakeSlack()
     create(core, store, slack)
     sess = session(core)
-    work, _ = core.plan_messages(store, sess, core.parse_messages(
-        [{"version": "1.0", "deleteSurface": {"surfaceId": "deploy_approval_42"}}]))
+    work = core.plan_messages(store, sess, core.parse_messages(
+        [{"version": "1.0", "deleteSurface": {"surfaceId": "deploy_approval_42"}}])).work
     results = run(core.commit(store, sess, work, slack.ops(core)))
     assert results == [{"surfaceId": "deploy_approval_42", "op": "deleted"}]
     kind, _, ts, text, blocks = slack.calls[-1]
@@ -152,12 +155,24 @@ def test_delete_strikes_card_and_forgets_it(core, store):
     assert store.get(core.surface_key(sess.session_key, "deploy_approval_42")) is None
 
 
-def test_recreate_replaces_in_place(core, store):
+def test_duplicate_create_is_an_integrity_error(core, store):
     slack = FakeSlack()
     create(core, store, slack)
-    _, notes = create(core, store, slack)
-    assert any("replaced in place" in n for n in notes)
-    assert [c[0] for c in slack.calls] == ["post", "update"]
+    results, plan = create(core, store, slack)
+    assert results == [] and plan.errors[0]["error"]["code"] == "INTEGRITY_ERROR"
+    assert "already exists" in plan.errors[0]["error"]["message"]
+    assert [c[0] for c in slack.calls] == ["post"]
+
+
+def test_delete_then_create_in_one_call_edits_in_place(core, store):
+    slack = FakeSlack()
+    create(core, store, slack)
+    sess = session(core)
+    msgs = [{"version": "1.0", "deleteSurface": {"surfaceId": "deploy_approval_42"}}] + example("deploy_approval")
+    plan = core.plan_messages(store, sess, core.parse_messages(msgs))
+    results = run(core.commit(store, sess, plan.work, slack.ops(core)))
+    assert plan.errors == [] and results[0]["op"] == "updated"
+    assert [c[0] for c in slack.calls] == ["post", "update"] and slack.calls[1][2] == "1700000000.001"
 
 
 # --- clicks ---------------------------------------------------------------------------
@@ -203,8 +218,8 @@ def test_update_unfreezes(core, store):
     run(core.handle_click(click_body(ts, "a2ui:btn:hold"), action, store=store, slack=slack.ops(core),
                           inject=lambda k, t: True, authorize=allow_requester))
     sess = session(core)
-    work, _ = core.plan_messages(store, sess, core.parse_messages(
-        [{"version": "1.0", "updateDataModel": {"surfaceId": "deploy_approval_42", "path": "/answer/note", "value": ""}}]))
+    work = core.plan_messages(store, sess, core.parse_messages(
+        [{"version": "1.0", "updateDataModel": {"surfaceId": "deploy_approval_42", "path": "/answer/note", "value": ""}}])).work
     run(core.commit(store, sess, work, slack.ops(core)))
     assert store.find_by_message("C1", ts)[1]["frozen"] is False
 
@@ -376,8 +391,11 @@ def test_tool_refuses_outside_slack(live, core, monkeypatch):
 
 def test_tool_reports_invalid_payload(live):
     plugin, app, ctx, loop = live
-    out = json.loads(plugin.handle_tool({"messages": [{"version": "1.0", "updateComponents": {"surfaceId": "x", "components": []}}]}))
+    out = json.loads(plugin.handle_tool({"messages": [{"version": "1.0", "nope": {}}]}))
     assert out["ok"] is False and "invalid A2UI payload" in out["error"]
+    out = json.loads(plugin.handle_tool({"messages": [{"version": "1.0", "updateComponents": {"surfaceId": "x", "components": []}}]}))
+    assert out["ok"] is False and out["surfaces"] == [] and out["errors"][0]["error"]["code"] == "INTEGRITY_ERROR"
+    assert app.client.calls == []
 
 
 def test_tool_surfaces_slack_rejection(live, monkeypatch):
