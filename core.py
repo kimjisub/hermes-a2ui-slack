@@ -464,12 +464,11 @@ async def commit(store: SurfaceStore, session: Session, work: dict, slack: Slack
         rec["inputs"], rec["buttons"], rec["tabs"], rec["live"], rec["modals"] = (
             rendered.inputs, rendered.buttons, rendered.tabs, rendered.live, rendered.modals)
         agent_calls = register_agent_calls(rec, rendered)
-        if rec.get("ts"):
-            await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
+        had_ts = bool(rec.get("ts"))
+        resp, rendered = await write_card(slack, rec, rendered)
+        if had_ts:
             op = "updated"
         else:
-            resp = await slack.post(channel=rec["channel"], thread_ts=rec.get("thread_ts") or None,
-                                    text=rendered.text, blocks=rendered.blocks)
             rec["ts"], rec["channel"] = resp.get("ts"), resp.get("channel") or rec["channel"]
             op = "posted"
         store.put(key, rec)
@@ -555,10 +554,51 @@ IMMEDIATE = Throttle(interval=0.0)
 
 
 def render_record(rec: dict, **kw: Any):
-    """Render a stored surface as it should currently look (frozen cards keep their footer)."""
+    """Render a stored surface as it should currently look (frozen cards keep their footer;
+    cards Slack rejected once stay in conservative ``safe`` mode)."""
+    kw.setdefault("safe", bool(rec.get("safe")))
     if rec.get("frozen"):
         return render_surface(rec, interactive=False, footer=rec.get("footer"), **kw)
     return render_surface(rec, **kw)
+
+
+BLOCK_ERRORS = frozenset({"invalid_blocks", "invalid_blocks_format", "invalid_attachments", "msg_blocks_too_long",
+                          "invalid_arguments"})
+
+
+def slack_error_code(exc: BaseException) -> str:
+    """The Slack Web API ``error`` code carried by an SDK exception (``SlackApiError.response``)."""
+    resp = getattr(exc, "response", None)
+    try:
+        data = resp.data if hasattr(resp, "data") else dict(resp or {})
+        return str(data.get("error") or "")
+    except Exception:
+        return ""
+
+
+async def write_card(slack: SlackOps, rec: dict, rendered: Any) -> tuple[dict, Any]:
+    """Post or edit *rec*'s message with *rendered*. If Slack rejects the rich blocks
+    (``invalid_blocks`` and friends: a markdown / table / video block or an attachment it will
+    not take here), re-render conservatively (``safe``) once, remember that on the record and retry."""
+    async def send(r: Any) -> dict:
+        kw: dict[str, Any] = {"text": r.text, "blocks": r.blocks}
+        if r.attachments:
+            kw["attachments"] = r.attachments
+        if rec.get("ts"):
+            return await slack.update(channel=rec["channel"], ts=rec["ts"], **kw) or {}
+        return await slack.post(channel=rec["channel"], thread_ts=rec.get("thread_ts") or None, **kw) or {}
+
+    try:
+        return await send(rendered), rendered
+    except Exception as exc:
+        if rec.get("safe") or slack_error_code(exc) not in BLOCK_ERRORS:
+            raise
+        rec["safe"] = True
+        safe = render_record(rec)
+        if not rec.get("frozen"):
+            rec["inputs"], rec["buttons"] = safe.inputs, safe.buttons
+        safe.warnings.append(f"Slack rejected the card ({slack_error_code(exc)}); re-rendered with conservative blocks")
+        return await send(safe), safe
 
 
 async def refresh(store: SurfaceStore, key: str, rec: dict, slack: SlackOps,
@@ -575,7 +615,8 @@ async def refresh(store: SurfaceStore, key: str, rec: dict, slack: SlackOps,
             forget_agent_calls(rec, envelopes)  # not delivered: a later render retries
     store.put(key, rec)
     if rec.get("ts"):
-        await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
+        await write_card(slack, rec, rendered)
+        store.put(key, rec)
 
 
 def _state_values(body: dict) -> dict:
@@ -616,7 +657,7 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
                               text="An answer was already sent. Wait for the agent to update the card.")
         return "already_sent"
     try:
-        value = json.loads(action.get("value") or "{}")
+        value = json.loads(action.get("value") or (action.get("selected_option") or {}).get("value") or "{}")
     except ValueError:
         value = {}
     component_id = str(value.get("c") or (rec.get("buttons") or {}).get(action_id, {}).get("component") or "")
@@ -908,6 +949,12 @@ async def _handle_view_action(body: dict, action: dict, *, store: SurfaceStore, 
         await _update_view(slack, body, _modal(rec, meta, notice=refusal).view)
         return "refused"
     info = current.buttons.get(action_id) or {}
+    if not info and action.get("selected_option"):  # an overflow menu option stands for a button
+        try:
+            picked = json.loads((action.get("selected_option") or {}).get("value") or "{}")
+            info = {"component": picked.get("c"), "scope": picked.get("p") or ""}
+        except ValueError:
+            info = {}
     component_id, scope = str(info.get("component") or ""), str(info.get("scope") or "")
     failures = _modal_failures(rec, meta, component_id, scope)
     if failures:

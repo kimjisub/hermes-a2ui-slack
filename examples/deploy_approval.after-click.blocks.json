@@ -40,11 +40,8 @@
       }
     },
     {
-      "type": "section",
-      "text": {
-        "type": "mrkdwn",
-        "text": "*Checks*\n• CI: all 412 tests passed\n• Staging: soaked for 24 hours, no new errors"
-      }
+      "type": "markdown",
+      "text": "**Checks**\n- CI: all 412 tests passed\n- Staging: soaked for 24 hours, no new errors"
     },
     {
       "type": "section",

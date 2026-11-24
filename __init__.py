@@ -121,13 +121,16 @@ def _client(channel: str, team_id: str = "") -> Any:
 
 
 def _slack_ops(team_id: str = "") -> core.SlackOps:
-    async def post(*, channel, thread_ts, text, blocks):
+    async def post(*, channel, thread_ts, text, blocks, attachments=None):
         resp = await _client(channel, team_id).chat_postMessage(
-            channel=channel, thread_ts=thread_ts, text=text, blocks=blocks, unfurl_links=False, unfurl_media=False)
+            channel=channel, thread_ts=thread_ts, text=text, blocks=blocks, unfurl_links=False, unfurl_media=False,
+            **({"attachments": attachments} if attachments else {}))
         return {"ts": resp["ts"], "channel": resp.get("channel") or channel}
 
-    async def update(*, channel, ts, text, blocks):
-        await _client(channel, team_id).chat_update(channel=channel, ts=ts, text=text, blocks=blocks)
+    async def update(*, channel, ts, text, blocks, attachments=None):
+        # Always send attachments: an edit without them would keep a colour Card's old attachment.
+        await _client(channel, team_id).chat_update(channel=channel, ts=ts, text=text, blocks=blocks,
+                                                    attachments=attachments or [])
         return {}
 
     async def ephemeral(*, channel, user, text, thread_ts=None):
