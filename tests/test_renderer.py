@@ -173,11 +173,11 @@ def test_slider_datetime_tabs(renderer):
                  {"id": "tm", "component": "DateTimeInput", "label": "T", "enableDate": False, "enableTime": True, "value": "09:30"},
                  {"id": "tabs", "component": "Tabs", "tabs": [{"title": "One", "child": "t1"}]}, T("t1", "first"),
                  data={"v": 4})
-    sl, dt, tm, title, body = out.blocks
+    sl, dt, tm, body = out.blocks  # a single tab needs no tab bar
     assert sl["element"] == {"type": "number_input", "is_decimal_allowed": True, "min_value": "0", "max_value": "10",
                              "initial_value": "4", "action_id": "a2ui:in:sl"}
     assert dt["element"]["initial_date"] == "2026-01-02" and tm["element"]["initial_time"] == "09:30"
-    assert title["text"]["text"] == "*One*" and body["text"]["text"] == "first"
+    assert body["text"]["text"] == "first"
 
 
 # --- bindings -------------------------------------------------------------------------

@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Optional
 from . import catalog as _catalog
 from . import validate
 from .functions import set_path
-from .renderer import (BUTTON_ACTION, apply_state_values, clip, esc, plain, press_failures, render_surface,
+from .renderer import (BUTTON_ACTION, TAB_ACTION, apply_state_values, clip, esc, plain, press_failures, render_surface,
                        resolve_action_ex)
 
 MAX_COMPONENTS = 300
@@ -243,8 +243,8 @@ async def commit(store: SurfaceStore, session: Session, work: dict, slack: Slack
             store.delete(key)
             results.append({"surfaceId": key.split(":", 1)[1], "op": "deleted"})
             continue
-        rendered = render_surface(rec)
-        rec["inputs"], rec["buttons"] = rendered.inputs, rendered.buttons
+        rendered = render_record(rec)
+        rec["inputs"], rec["buttons"], rec["tabs"] = rendered.inputs, rendered.buttons, rendered.tabs
         if rec.get("ts"):
             await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
             op = "updated"
@@ -294,12 +294,36 @@ def action_message(action: dict, user_id: str, data_model: Optional[dict]) -> st
     return clip("\n".join(lines), MAX_INJECT_CHARS)
 
 
+def render_record(rec: dict, **kw: Any):
+    """Render a stored surface as it should currently look (frozen cards keep their footer)."""
+    if rec.get("frozen"):
+        return render_surface(rec, interactive=False, footer=rec.get("footer"), **kw)
+    return render_surface(rec, **kw)
+
+
+async def refresh(store: SurfaceStore, key: str, rec: dict, slack: SlackOps) -> None:
+    """Re-render *rec* locally (no agent turn) and edit its Slack message."""
+    rendered = render_record(rec)
+    if not rec.get("frozen"):
+        rec["inputs"], rec["buttons"] = rendered.inputs, rendered.buttons
+    rec["tabs"] = rendered.tabs
+    store.put(key, rec)
+    if rec.get("ts"):
+        await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
+
+
+def _state_values(body: dict) -> dict:
+    return ((body.get("state") or {}).get("values") or {}) if isinstance(body, dict) else {}
+
+
 async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps,
                        inject: Callable[[str, str], bool],
                        authorize: Callable[[dict, str], Optional[str]]) -> str:
     """Everything after ``ack()``. Returns a short outcome code (tests and logs)."""
     channel, ts, thread_ts, user_id = _origin(body)
     action_id = str(action.get("action_id") or "")
+    if action_id.startswith(TAB_ACTION):
+        return await _handle_tab(body, action, store=store, slack=slack)
     if not action_id.startswith(BUTTON_ACTION):
         return "ignored"  # input elements send nothing on their own; stray selects just ack
     found = store.find_by_message(channel, ts)
@@ -322,20 +346,16 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
         value = {}
     component_id = str(value.get("c") or (rec.get("buttons") or {}).get(action_id, {}).get("component") or "")
     scope = str(value.get("p") or (rec.get("buttons") or {}).get(action_id, {}).get("scope") or "")
-    apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, (body.get("state") or {}).get("values") or {})
+    apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, _state_values(body))
     failures = press_failures(rec, component_id, scope)
     ui = rec.setdefault("ui", {})
     if failures:
         # Checks failed: keep the card interactive, show the messages inline and privately, inject nothing.
         ui["checkErrors"] = failures
-        store.put(key, rec)
-        rendered = render_surface(rec)
-        rec["inputs"], rec["buttons"] = rendered.inputs, rendered.buttons
-        store.put(key, rec)
         try:
-            await slack.update(channel=channel, ts=ts, text=rendered.text, blocks=rendered.blocks)
+            await refresh(store, key, rec, slack)
         except Exception:
-            pass
+            store.put(key, rec)
         lines = [f"• {f.get('message') or 'Invalid value'}" for fs in failures.values() for f in fs
                  if (f.get("severity") or "error") == "error"]
         await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
@@ -366,10 +386,37 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
     label = next((el.get("text", {}).get("text") for blk in (body.get("message") or {}).get("blocks") or []
                   if blk.get("type") == "actions" for el in blk.get("elements") or [] if el.get("action_id") == action_id),
                  a2ui_action["name"])
-    rendered = render_surface(rec, interactive=False,
-                              footer=f"✅ <@{user_id}> → *{esc(str(label))}* · sent to the agent")
+    rec["footer"] = f"✅ <@{user_id}> → *{esc(str(label))}* · sent to the agent"
+    store.put(key, rec)
     try:
-        await slack.update(channel=channel, ts=ts, text=rendered.text, blocks=rendered.blocks)
+        await refresh(store, key, rec, slack)
     except Exception:
         pass  # the turn is already queued; a stale card is cosmetic
     return "injected"
+
+
+async def _handle_tab(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps) -> str:
+    """Tab bar press: switch the active tab and re-render locally (no agent turn).
+
+    Anyone who can see the card may switch tabs (it only changes what is shown); typed input is
+    folded into the data model first so it survives the re-render."""
+    channel, ts, _thread_ts, _user = _origin(body)
+    found = store.find_by_message(channel, ts)
+    if found is None:
+        return "unknown_card"
+    key, rec = found
+    tab = (rec.get("tabs") or {}).get(str(action.get("action_id") or "")) or {}
+    inst = tab.get("inst")
+    index = tab.get("index")
+    if index is None:  # static_select tab picker
+        try:
+            index = int(((action.get("selected_option") or {}).get("value")) or 0)
+        except (TypeError, ValueError):
+            index = 0
+    if inst is None:
+        return "ignored"
+    if not rec.get("frozen"):
+        apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, _state_values(body))
+    rec.setdefault("ui", {}).setdefault("tabs", {})[inst] = int(index)
+    await refresh(store, key, rec, slack)
+    return "tab_switched"

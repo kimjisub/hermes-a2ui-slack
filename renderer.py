@@ -66,6 +66,8 @@ MAX_TABLE_CHARS = 10_000
 ACTION_PREFIX = "a2ui:"
 BUTTON_ACTION = ACTION_PREFIX + "btn:"
 INPUT_ACTION = ACTION_PREFIX + "in:"
+TAB_ACTION = ACTION_PREFIX + "tab:"
+MAX_TAB_BUTTONS = 5     # more tabs than this become a static_select
 BLOCK_PREFIX = ACTION_PREFIX + "b:"
 
 # Every icon name of the v1.0 basic catalog, plus a few common snake_case aliases.
@@ -107,6 +109,8 @@ class Rendered:
     errors: list[dict] = field(default_factory=list)
     # instance id -> {"failures": [ValidationResult], "block_id", "component", "scope"} (validate=True)
     check_failures: dict[str, dict] = field(default_factory=dict)
+    # tab bar action_id -> {"inst": Tabs instance id, "index": tab index (None for a select)}
+    tabs: dict[str, dict] = field(default_factory=dict)
 
 
 # --- data model and dynamic values (see functions.py) -------------------------------
@@ -216,6 +220,7 @@ class _Renderer:
         self.validate = validate        # evaluate @checks of every rendered component (button press)
         self.check_errors = ui.get("checkErrors") if isinstance(ui.get("checkErrors"), dict) else {}
         self.check_failures: dict[str, dict] = {}
+        self.tabs: dict[str, dict] = {}
         self.blocks: list[Block] = []
         self.inputs: dict[str, dict[str, str]] = {}
         self.buttons: dict[str, dict[str, str]] = {}
@@ -253,7 +258,7 @@ class _Renderer:
         joined = " · ".join(" ".join(x.split()) for x in self.fallback if x and x.strip())
         text = clip(joined or "A2UI card", MAX_FALLBACK_TEXT)
         return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings, list(self.ev.errors),
-                        check_failures=self.check_failures)
+                        check_failures=self.check_failures, tabs=self.tabs)
 
     def children_of(self, comp: dict, ctx: Ctx) -> list[tuple[str, Ctx]]:
         kids = comp.get("children")
@@ -403,13 +408,46 @@ class _Renderer:
             self.node(kid, kctx, depth + 1, stack)
 
     def c_Tabs(self, cid, comp, ctx, depth, stack):
-        for tab in comp.get("tabs") or []:
-            if not isinstance(tab, dict):
-                continue
-            title = self._str(tab.get("title"), ctx)
-            self.blocks.extend(_section(f"*{esc(plain(title))}*"))
-            if tab.get("child") is not None:
-                self.node(str(tab["child"]), ctx, depth + 1, stack)
+        """A tab bar (buttons, or a select for many tabs) and only the active tab's content.
+
+        The active tab lives in the surface's UI state (``ui.tabs[instance]``) and switching is a
+        local re-render (``chat.update``) with no agent round-trip."""
+        tabs = [t for t in comp.get("tabs") or [] if isinstance(t, dict)]
+        if not tabs:
+            return
+        inst = self._inst(cid, ctx)
+        try:
+            active = int((self.ui.get("tabs") or {}).get(inst, 0))
+        except (TypeError, ValueError):
+            active = 0
+        active = min(max(active, 0), len(tabs) - 1)
+        titles = [plain(self._str(t.get("title"), ctx)) or f"Tab {i + 1}" for i, t in enumerate(tabs)]
+        self.fallback.append(titles[active])
+        if self.interactive and len(tabs) > 1:
+            block_id = self._uid(_safe_id(BLOCK_PREFIX + "tabs:", inst))
+            if len(tabs) <= MAX_TAB_BUTTONS:
+                elements = []
+                for i, title in enumerate(titles):
+                    aid = self._uid(_safe_id(TAB_ACTION, f"{inst}:{i}"))
+                    btn: Block = {"type": "button", "action_id": aid, "value": str(i),
+                                  "text": _pt(("● " if i == active else "") + title)}
+                    if i == active:
+                        btn["style"] = "primary"
+                    elements.append(btn)
+                    self.tabs[aid] = {"inst": inst, "index": i}
+            else:
+                aid = self._uid(_safe_id(TAB_ACTION, inst))
+                options = [{"text": _pt(t), "value": str(i)} for i, t in enumerate(titles[:MAX_SELECT_OPTIONS])]
+                elements = [{"type": "static_select", "action_id": aid, "options": options,
+                             "initial_option": options[min(active, len(options) - 1)], "placeholder": _pt("Tab")}]
+                self.tabs[aid] = {"inst": inst, "index": None}
+            self.blocks.append({"type": "actions", "block_id": block_id, "elements": elements})
+        elif len(tabs) > 1:
+            bar = " · ".join(f"*{esc(t)}*" if i == active else esc(t) for i, t in enumerate(titles))
+            self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(bar, MAX_SECTION_TEXT)}]})
+        child = tabs[active].get("child")
+        if child is not None:
+            self.node(str(child), ctx, depth + 1, stack)
 
     def c_Modal(self, cid, comp, ctx, depth, stack):
         if comp.get("content") is not None:
