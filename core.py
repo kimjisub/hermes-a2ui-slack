@@ -24,6 +24,7 @@ from .renderer import (BUTTON_ACTION, INPUT_ACTION, TAB_ACTION, apply_state_valu
                        resolve_action_ex)
 
 MAX_COMPONENTS = 300
+MAX_FRAMES = 20
 MAX_PAYLOAD_CHARS = 100_000
 MAX_INJECT_CHARS = 8000
 STATE_TTL_SECONDS = 14 * 24 * 3600
@@ -142,9 +143,10 @@ class Plan:
     work: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
     errors: list = field(default_factory=list)   # renderer_to_agent ``error`` envelopes
+    frames: list = field(default_factory=list)   # work snapshots after each envelope (progressive)
 
 
-def plan_messages(store: SurfaceStore, session: Session, messages: list[dict]) -> Plan:
+def plan_messages(store: SurfaceStore, session: Session, messages: list[dict], *, frames: bool = False) -> Plan:
     """Apply envelopes to in-memory copies of this session's records, without touching Slack or the
     file. An invalid envelope is skipped and reported (``Plan.errors``); the others still apply.
 
@@ -218,6 +220,10 @@ def plan_messages(store: SurfaceStore, session: Session, messages: list[dict]) -
             deleted[key] = rec
             rec = None
         plan.work[key] = rec
+        if frames:
+            plan.frames.append(json.loads(json.dumps(plan.work)))
+    if frames and len(plan.frames) > MAX_FRAMES:  # keep the first frames and always the final state
+        plan.frames = plan.frames[: MAX_FRAMES - 1] + [plan.frames[-1]]
     return plan
 
 
@@ -231,11 +237,21 @@ class SlackOps:
     ephemeral: SlackCall   # (channel, user, text, thread_ts) -> {}
 
 
-async def commit(store: SurfaceStore, session: Session, work: dict, slack: SlackOps) -> list[dict]:
-    """Render and post/update each touched surface, saving state after each Slack write."""
+async def commit(store: SurfaceStore, session: Session, work: dict, slack: SlackOps,
+                 throttle: Optional[Throttle] = None, continuing: bool = False) -> list[dict]:
+    """Render and post/update each touched surface, saving state after each Slack write.
+
+    All envelopes of one call are already coalesced into ``work`` (one write per surface);
+    ``throttle`` spaces writes to the same card across calls (streamed incremental updates).
+    ``continuing``: *work* is a later frame of the same call, so a surface posted by an earlier
+    frame is edited instead of posted again."""
     results = []
     for key, rec in work.items():
         old = store.get(key)
+        if continuing and rec is not None and not rec.get("ts") and old and old.get("ts"):
+            rec = dict(rec, ts=old["ts"], channel=old.get("channel") or rec.get("channel"))
+        if throttle is not None:
+            await throttle.wait(key)
         if rec is None:
             if old and old.get("ts"):
                 title = plain(render_surface(old, interactive=False).text)

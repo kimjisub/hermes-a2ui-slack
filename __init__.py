@@ -72,6 +72,12 @@ TOOL_SCHEMA = {
                 "description": "A2UI v1.0 agent->renderer envelopes, applied in order.",
                 "items": {"type": "object"},
             },
+            "progressive": {
+                "type": "boolean",
+                "description": "Render after each envelope (throttled to one card edit per second) so the card "
+                               "builds up visibly, like a streamed A2UI surface. Default false: all envelopes "
+                               "are coalesced into one post/edit.",
+            },
         },
         "required": ["messages"],
     },
@@ -178,12 +184,22 @@ def handle_tool(args: dict, **_kw: Any) -> str:
         pass
     try:
         messages = core.parse_messages(args.get("messages"))
-        plan = core.plan_messages(STORE, session, messages)
+        progressive = bool(args.get("progressive"))
+        plan = core.plan_messages(STORE, session, messages, frames=progressive)
     except (ValueError, TypeError) as exc:
         return _err(f"invalid A2UI payload: {exc}")
-    future = asyncio.run_coroutine_threadsafe(core.commit(STORE, session, plan.work, _slack_ops(session.team_id)), loop)
+    frames = plan.frames if progressive and plan.frames else [plan.work]
+
+    async def run() -> list[dict]:
+        results: list[dict] = []
+        for i, frame in enumerate(frames):
+            results = await core.commit(STORE, session, frame, _slack_ops(session.team_id), throttle=THROTTLE,
+                                        continuing=i > 0)
+        return results
+
+    future = asyncio.run_coroutine_threadsafe(run(), loop)
     try:
-        results = future.result(timeout=SLACK_TIMEOUT_S)
+        results = future.result(timeout=SLACK_TIMEOUT_S + len(frames) * THROTTLE.interval)
     except Exception as exc:
         future.cancel()
         return _err(f"Slack rejected the card: {_slack_error(exc)}",

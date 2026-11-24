@@ -329,6 +329,7 @@ def live(plugin, core, tmp_path, monkeypatch):
     asyncio.run_coroutine_threadsafe(_call_factory(ctx.platform[0][1], app), loop).result(5)
     monkeypatch.setattr(plugin, "STORE", core.SurfaceStore(tmp_path / "s.json"))
     monkeypatch.setattr(plugin, "_session", lambda: session(core))
+    monkeypatch.setattr(plugin, "THROTTLE", core.Throttle(interval=0.0))
     yield plugin, app, ctx, loop
     loop.call_soon_threadsafe(loop.stop)
     thread.join(5)
