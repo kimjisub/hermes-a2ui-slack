@@ -1,9 +1,10 @@
 """a2ui-slack — render A2UI v1.0 surfaces as Slack Block Kit cards in the current thread.
 
 The model calls ``a2ui_render(messages=[...])`` with A2UI agent->renderer envelopes
-(createSurface / updateComponents / updateDataModel / deleteSurface). The plugin renders the
-surface (``renderer.py``, pure), posts it into THIS session's Slack thread — never another chat —
-and keeps ``{surface -> channel, thread, message ts, components, dataModel}`` in
+(createSurface / updateComponents / updateDataModel / deleteSurface, plus the function RPC
+envelopes callRendererFunction / agentFunctionResponse). The plugin renders the surface
+(``renderer.py``, pure), posts it into THIS session's Slack thread — never another chat — and
+keeps ``{surface -> channel, thread, message ts, components, dataModel, UI state}`` in
 ``<HERMES_HOME>/cache/a2ui-slack/surfaces.json`` so later updates edit the same message.
 
 A click on a card button (action ids under ``a2ui:``) is acked, checked against the user whose
@@ -48,18 +49,20 @@ if _rt is None:
     _rt.app = _rt.adapter = _rt.loop = _rt.ctx = None
     sys.modules[_RT_NAME] = _rt
 
-TOOL_DESCRIPTION = """Show an interactive card (A2UI v1.0, basic catalog) in the CURRENT Slack thread, and update it later.
-Pass `messages`: a list of A2UI envelopes, each {"version":"1.0", <one of>}:
-- createSurface {surfaceId, components[], dataModel{}, sendDataModel?}  (posts a new card; same surfaceId again replaces it in place)
-- updateComponents {surfaceId, components[]}  (merge by id, edits the same message)
-- updateDataModel {surfaceId, path:"/a/b" (default "/"), value}  (null deletes)
-- deleteSurface {surfaceId}  (card is struck through)
-Components are a FLAT list; each has "id" and "component"; one must have id "root"; children are ids.
-Values may be literals or bindings {"@path":"/x"} (relative paths inside list templates) or {"@call":"formatString","args":{"value":"Hi ${/name}"}}.
-Supported: Text{text (simple markdown; "# Title" -> header), variant body|caption}; Column/List{children[] or {componentId,path} template}; Row{children} (all Buttons -> one button row); Card{child}; Divider; Image{url, description}; Icon{name}; Button{child: Text id, variant primary|default|borderless, action:{event:{name, context{...}}} or {functionCall:{call:"openUrl",args:{url}}}}; TextField{label, value:{@path}, variant shortText|longText|number}; CheckBox{label, value:{@path}}; ChoicePicker{label, variant mutuallyExclusive|multipleSelection, options[{label,value}], value:{@path} (string list)}; Slider{label,min,max,value}; DateTimeInput{label,value,enableDate,enableTime}; Tabs; others show a placeholder.
-Slack limits: <=50 blocks, button labels <=75 chars. Inputs are only read when a button is pressed.
-When the user presses a button you receive a new user message: "[A2UI action] surface=<id> action=<name> context=<json>" (plus dataModel=<json> if sendDataModel) — bind input paths in the button's event.context (e.g. "note":{"@path":"/form/note"}) to get their values. After a press the card is frozen until you send updateComponents/updateDataModel (e.g. to show the outcome) or deleteSurface.
-Only works in Slack conversations; it cannot target another channel."""
+TOOL_DESCRIPTION = """Show an interactive card (A2UI v1.0) in the CURRENT Slack thread, update it, and exchange function calls with it.
+`messages`: A2UI envelopes, each {"version":"1.0", <one of>}:
+- createSurface {surfaceId, catalogId, components[], dataModel{}, sendDataModel?}: posts a card. An existing surfaceId is an INTEGRITY_ERROR; deleteSurface + createSurface in one call rebuilds it in place.
+- updateComponents {surfaceId, components[]} (merge by id) / updateDataModel {surfaceId, path (default "/"), value (null deletes)}: edit the same message.
+- deleteSurface {surfaceId}: strikes the card through.
+- callRendererFunction {functionCallId, callFunction{@call, catalogId, args}}: Slack catalog notify / copyText / getDataModel; the answer is a rendererFunctionResponse in the result.
+- agentFunctionResponse {functionCallId, value | error{code,message}}: answer a callAgentFunction.
+Components: FLAT list, each {id, component}; one id is "root"; children are ids. Values: literals, {"@path":"/x"} (relative in list templates), {"@call":fn,"args":{}}: formatString ("Hi ${/name}"), formatNumber, formatCurrency, formatDate (TR35), pluralize, and/or/not.
+Basic catalog: Text (markdown; "# x" header; caption), Column, Row, List (template {componentId,path}), Card, Divider, Image, Icon, Video, AudioPlayer, Button {child, variant primary|default|borderless, action {event{name,context}} | {functionCall}}, TextField (shortText|longText|number|obscured), CheckBox, ChoicePicker, Slider, DateTimeInput, Tabs (real tab bar, local switching), Modal {trigger, content} (a Slack modal; its primary button is Submit). Slack catalog (a2ui_capabilities): Table {columns, rows}.
+@checks on inputs/buttons (required, regex, length, numeric, email...) block the press with inline errors. @accessibility maps to Slack labels and alt text. Optional @metadata.extensions.slack: color (Card colour bar), embed (Video block), inputType email|url|rich_text.
+A function no catalog implements (e.g. {"@call":"verifyProvider"}) is yours: bindings and checks using it, or a Button functionCall, produce callAgentFunction (in this result, or injected later as "[A2UI callAgentFunction] {...}"); answer with agentFunctionResponse.
+A press arrives as a user message "[A2UI action] surface=<id> action=<name> context=<json>" (plus dataModel if sendDataModel); bind inputs into event.context to receive them. The card then freezes until you update or delete it. Inputs that other components read re-render locally on change.
+Errors come back as A2UI error messages (VALIDATION_FAILED with a JSON pointer, INTEGRITY_ERROR, CATALOG_NOT_FOUND, EXPRESSION_ERROR); invalid envelopes are skipped, the rest apply.
+Slack limits: 50 blocks, 75-char button labels, one table per message. Only the current Slack conversation."""
 
 TOOL_SCHEMA = {
     "name": TOOL_NAME,
@@ -94,9 +97,13 @@ CAPS_TOOL_SCHEMA = {
 
 CAPABILITY_NOTES = {
     "components": "basic catalog: all 18 components; Slack catalog: Table",
-    "limits": "50 blocks per card, 75-char button labels, 3000-char text sections, 100 select options, "
-              "one table per message (100 rows x 20 columns)",
-    "inputs": "input values reach the agent with a button press (in the action context or sendDataModel)",
+    "functions": "basic catalog: all 14 (rendererOnly); Slack catalog: notify, copyText (rendererOrAgent), "
+                 "getDataModel (agentOnly); any other function is an agent function (callAgentFunction)",
+    "extensions": "@metadata.extensions.slack: color (Card), embed (Video), inputType email|url|rich_text (TextField)",
+    "limits": "50 blocks per card (100 in modals), 75-char button labels, 3000-char text sections, "
+              "12,000 markdown chars, 100 select options, one table per message (100 rows x 20 columns)",
+    "inputs": "input values reach the agent with a button press (in the action context or sendDataModel); "
+              "inputs that other components read re-render the card locally on change",
 }
 
 
