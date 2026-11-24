@@ -46,6 +46,8 @@ from .functions import (Evaluator, Scope, check_results, get_path, join_path, po
                         safe_url, set_path, to_bool, to_text)
 
 MAX_BLOCKS = 50
+MAX_MODAL_BLOCKS = 100
+MAX_VIEW_TEXT = 24      # modal title / submit / close labels
 MAX_SECTION_TEXT = 3000
 MAX_HEADER_TEXT = 150
 MAX_PLAIN_LABEL = 75
@@ -67,6 +69,8 @@ ACTION_PREFIX = "a2ui:"
 BUTTON_ACTION = ACTION_PREFIX + "btn:"
 INPUT_ACTION = ACTION_PREFIX + "in:"
 TAB_ACTION = ACTION_PREFIX + "tab:"
+MODAL_ACTION = ACTION_PREFIX + "modal:"
+MODAL_CALLBACK = ACTION_PREFIX + "modal"
 MAX_TAB_BUTTONS = 5     # more tabs than this become a static_select
 BLOCK_PREFIX = ACTION_PREFIX + "b:"
 
@@ -113,6 +117,8 @@ class Rendered:
     tabs: dict[str, dict] = field(default_factory=dict)
     # block_ids of inputs that dispatch on change because other components depend on their value
     live: list[str] = field(default_factory=list)
+    # modal trigger action_id -> {"modal": Modal component id, "scope", "index"}
+    modals: dict[str, dict] = field(default_factory=dict)
 
 
 # --- data model and dynamic values (see functions.py) -------------------------------
@@ -223,6 +229,8 @@ class _Renderer:
         self.check_errors = ui.get("checkErrors") if isinstance(ui.get("checkErrors"), dict) else {}
         self.check_failures: dict[str, dict] = {}
         self.tabs: dict[str, dict] = {}
+        self.modals: dict[str, dict] = {}
+        self.skip_button: Optional[tuple[str, str]] = None   # (component, scope) shown as the modal submit
         self._input_blocks: dict[str, tuple[Block, str]] = {}
         self._live_insts: set[str] = set()
         self.live: list[str] = []
@@ -264,7 +272,7 @@ class _Renderer:
         joined = " · ".join(" ".join(x.split()) for x in self.fallback if x and x.strip())
         text = clip(joined or "A2UI card", MAX_FALLBACK_TEXT)
         return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings, list(self.ev.errors),
-                        check_failures=self.check_failures, tabs=self.tabs, live=self.live)
+                        check_failures=self.check_failures, tabs=self.tabs, live=self.live, modals=self.modals)
 
     def children_of(self, comp: dict, ctx: Ctx) -> list[tuple[str, Ctx]]:
         kids = comp.get("children")
@@ -466,9 +474,38 @@ class _Renderer:
             self.node(str(child), ctx, depth + 1, stack)
 
     def c_Modal(self, cid, comp, ctx, depth, stack):
-        if comp.get("content") is not None:
-            self.blocks.append({"type": "divider"})
-            self.node(str(comp["content"]), ctx, depth + 1, stack)
+        """Modal: the trigger renders in the card and opens a real Slack modal (``views.open``)
+        holding the content. Inside a modal, a nested Modal's content is shown inline."""
+        content = comp.get("content")
+        if self.mode == "modal":
+            if content is not None:
+                self.blocks.append({"type": "divider"})
+                self.node(str(content), ctx, depth + 1, stack)
+            return
+        trigger = self.components.get(str(comp.get("trigger")))
+        a11y = self._a11y(comp, ctx)
+        if not self.interactive:
+            if trigger is not None and trigger.get("component") != "Button":
+                self.node(str(comp["trigger"]), ctx, depth + 1, stack)
+            return
+        inst = self._inst(cid, ctx)
+        if trigger is not None and trigger.get("component") == "Button":
+            label = plain(self._label_of(trigger, ctx)) or a11y["label"] or "Open"
+            variant = trigger.get("variant")
+        else:
+            if trigger is not None:
+                self.node(str(comp["trigger"]), ctx, depth + 1, stack)
+            label, variant = a11y["label"] or "Open", None
+        aid = self._uid(_safe_id(MODAL_ACTION, inst))
+        button: Block = {"type": "button", "action_id": aid, "text": _pt(label),
+                         "value": json.dumps({"m": cid, "p": ctx.path, "i": ctx.index}, separators=(",", ":"))}
+        if variant == "primary":
+            button["style"] = "primary"
+        if a11y["label"]:
+            button["accessibility_label"] = clip(a11y["label"], MAX_PLAIN_LABEL)
+        self.modals[aid] = {"modal": cid, "scope": ctx.path, "index": ctx.index}
+        self.fallback.append(f"[{label}]")
+        self.blocks.append({"type": "actions", "elements": [button], "_merge": True})
 
     def c_Divider(self, cid, comp, ctx, depth, stack):
         if comp.get("axis") != "vertical":
@@ -538,7 +575,7 @@ class _Renderer:
         a11y = self._a11y(comp, ctx)
         if not a11y["hidden"]:
             self.fallback.append(f"[{a11y['label'] or label}]")
-        if not self.interactive:
+        if not self.interactive or self.skip_button == (cid, ctx.path):
             return
         action = comp.get("action") or {}
         inst = self._inst(cid, ctx)
@@ -572,7 +609,8 @@ class _Renderer:
             failures = check_results(checks, self.ev, ctx)
             if failures:
                 self.check_failures[inst] = {"failures": failures, "block_id": block_id,
-                                             "component": str(comp.get("id")), "scope": ctx.path}
+                                             "component": str(comp.get("id")), "scope": ctx.path,
+                                             "path": self._value_path(comp, ctx) if block_id else None}
         shown = (self.check_errors or {}).get(inst)
         if shown:
             self._live_insts.add(inst)  # re-validate while the user fixes it
@@ -827,10 +865,11 @@ class _Renderer:
         self.blocks = out
 
     def _enforce_limits(self) -> None:
-        if len(self.blocks) <= MAX_BLOCKS:
+        limit = MAX_MODAL_BLOCKS if self.mode == "modal" else MAX_BLOCKS
+        if len(self.blocks) <= limit:
             return
         interactive = {"actions", "input"}
-        excess = len(self.blocks) - (MAX_BLOCKS - 1)
+        excess = len(self.blocks) - (limit - 1)
         keep = list(self.blocks)
         # Drop non-interactive blocks from the end first: buttons and inputs carry the reply path.
         for i in range(len(keep) - 1, -1, -1):
@@ -840,7 +879,7 @@ class _Renderer:
                 keep.pop(i)
                 excess -= 1
         if excess > 0:  # still too many: hard cut
-            keep = keep[: MAX_BLOCKS - 1]
+            keep = keep[: limit - 1]
         dropped = len(self.blocks) - len(keep)
         self.warnings.append(f"block limit: dropped {dropped} block(s)")
         for bid in [b for b in self.inputs if b not in {blk.get("block_id") for blk in keep}]:
@@ -963,13 +1002,140 @@ def press_failures(surface: dict, component_id: str, scope: str = "") -> dict[st
 
     A2UI disables a button whose checks fail; Slack buttons cannot be disabled, so the press is
     intercepted instead and the failures are shown inline (``surface["ui"]["checkErrors"]``)."""
-    rendered = render_surface(surface, validate=True)
-    button_inst = component_id if not scope else f"{component_id}@{scope}"
+    return blocking_failures(render_surface(surface, validate=True).check_failures, component_id, scope,
+                             action_refs(surface, component_id, scope))
+
+
+_TEMPLATE_PATH = re.compile(r"\$\{\s*([^${}()'\"\s,:]+)\s*\}")
+
+
+def action_refs(surface: dict, component_id: Optional[str], scope: str = "") -> Optional[set[str]]:
+    """Data-model paths a button's action sends (its event context / function arguments).
+
+    ``None`` means "everything" (``sendDataModel`` surfaces send the whole model)."""
+    if surface.get("sendDataModel") or not component_id:
+        return None
+    comp = find_component(surface, component_id) or {}
+    refs: set[str] = set()
+
+    def walk(v: Any) -> None:
+        if isinstance(v, dict):
+            if isinstance(v.get("@path"), str):
+                refs.add(join_path(scope, v["@path"]))
+            for item in v.values():
+                walk(item)
+        elif isinstance(v, list):
+            for item in v:
+                walk(item)
+        elif isinstance(v, str) and "${" in v:
+            refs.update(join_path(scope, m) for m in _TEMPLATE_PATH.findall(v))
+
+    walk(comp.get("action") or {})
+    return refs
+
+
+def _related(path: Optional[str], refs: set[str]) -> bool:
+    if not path:
+        return False
+    p = path.rstrip("/")
+    return any(r == path or r.startswith(p + "/") or path.startswith(r.rstrip("/") + "/") for r in refs)
+
+
+def blocking_failures(check_failures: dict, component_id: Optional[str], scope: str = "",
+                      refs: Optional[set[str]] = None) -> dict[str, list[dict]]:
+    """Filter a validate-render's ``check_failures`` to what blocks pressing *component_id*: the
+    button's own checks, and the checks of inputs whose value the action sends (*refs*; ``None`` =
+    every input)."""
+    button_inst = (component_id if not scope else f"{component_id}@{scope}") if component_id else None
     out: dict[str, list[dict]] = {}
-    for inst, info in rendered.check_failures.items():
+    for inst, info in check_failures.items():
         if info.get("block_id") is None and inst != button_inst:
             continue  # another button's checks do not block this press
+        if info.get("block_id") is not None and refs is not None and not _related(info.get("path"), refs):
+            continue  # an input this action does not send
         blocking = [f for f in info["failures"] if (f.get("severity") or "error") == "error"]
         if blocking:
             out[inst] = info["failures"]
     return out
+
+
+@dataclass
+class ModalView:
+    view: dict
+    inputs: dict
+    buttons: dict
+    tabs: dict
+    live: list
+    submit: Optional[dict]          # {"component", "scope"} of the event button behind "Submit"
+    check_failures: dict
+    errors: list
+
+
+def _modal_submit(r: "_Renderer", content_id: str, ctx: Ctx) -> Optional[tuple[str, str, str]]:
+    """The event Button inside the modal content that becomes the modal's Submit: the first
+    ``primary`` one, else the first one. Returns ``(component id, scope, label)``."""
+    found: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+
+    def walk(cid: str, c: Ctx, depth: int) -> None:
+        if cid in seen or depth > MAX_DEPTH:
+            return
+        seen.add(cid)
+        comp = r.components.get(cid) or {}
+        if comp.get("component") == "Button" and isinstance((comp.get("action") or {}).get("event"), dict):
+            found.append((0 if comp.get("variant") == "primary" else 1, cid, plain(r._label_of(comp, c)) or cid))
+            return
+        if comp.get("component") == "Modal":
+            return
+        for kid, kctx in r.children_of(comp, c):
+            if not (isinstance(comp.get("children"), dict)):  # templates repeat: no single submit there
+                walk(kid, kctx, depth + 1)
+        for tab in comp.get("tabs") or []:
+            if isinstance(tab, dict) and tab.get("child") is not None:
+                walk(str(tab["child"]), c, depth + 1)
+
+    walk(content_id, ctx, 0)
+    if not found:
+        return None
+    found.sort(key=lambda f: f[0])
+    _, cid, label = found[0]
+    return cid, ctx.path, label
+
+
+def render_modal(surface: dict, modal_id: str, scope: str = "", index: Optional[int] = None, *,
+                 metadata: str = "", validate: bool = False, notice: Optional[str] = None) -> ModalView:
+    """The Slack ``modal`` view for the A2UI Modal *modal_id* of *surface* (``views.open``).
+
+    The content renders with modal-safe blocks (up to 100). Its main event Button becomes the
+    view's Submit button, so ``view_submission`` can run A2UI ``@checks`` and answer with
+    ``response_action: errors`` before the action is sent. ``notice`` replaces the content (shown
+    after a button inside the modal has been sent)."""
+    r = _Renderer(surface if isinstance(surface, dict) else {}, True, mode="modal", validate=validate)
+    comp = r.components.get(modal_id) or {}
+    ctx = Ctx(scope, index)
+    a11y = r._a11y(comp, ctx)
+    trigger = r.components.get(str(comp.get("trigger"))) or {}
+    title = a11y["label"] or (plain(r._label_of(trigger, ctx)) if trigger.get("component") == "Button" else "") or "Details"
+    submit = None
+    if notice is not None:
+        r.blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": clip(notice, MAX_SECTION_TEXT)}}]
+    elif comp.get("content") is not None:
+        sub = _modal_submit(r, str(comp["content"]), ctx)
+        if sub:
+            r.skip_button = (sub[0], sub[1])
+            submit = {"component": sub[0], "scope": sub[1], "label": sub[2]}
+        r.node(str(comp["content"]), ctx, 1, set())
+        if sub:  # the submit button is not drawn, but its @checks still apply (shown at the bottom)
+            sctx = Ctx(sub[1], ctx.index)
+            r._checks(r.components.get(sub[0]) or {}, sctx, r._inst(sub[0], sctx), None)
+        r._mark_live()
+        r._merge_actions()
+        r._enforce_limits()
+    if not r.blocks:
+        r.blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": "_(empty)_"}]}]
+    view: Block = {"type": "modal", "callback_id": MODAL_CALLBACK, "title": _pt(title, MAX_VIEW_TEXT),
+                   "close": _pt("Close" if notice is not None or not (submit or r.inputs) else "Cancel", MAX_VIEW_TEXT),
+                   "blocks": r.blocks, "private_metadata": metadata[:3000]}
+    if notice is None and (submit or r.inputs):
+        view["submit"] = _pt(submit["label"] if submit else "Done", MAX_VIEW_TEXT)
+    return ModalView(view, r.inputs, r.buttons, r.tabs, r.live, submit, r.check_failures, list(r.ev.errors))

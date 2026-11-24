@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import _compat, catalog, core
-from .renderer import ACTION_PREFIX
+from .renderer import ACTION_PREFIX, MODAL_CALLBACK
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,13 @@ def _slack_ops(team_id: str = "") -> core.SlackOps:
             logger.warning("a2ui-slack: ephemeral notice failed", exc_info=True)
         return {}
 
-    return core.SlackOps(post=post, update=update, ephemeral=ephemeral)
+    async def open_view(*, trigger_id, view):
+        return await _client("", team_id).views_open(trigger_id=trigger_id, view=view)
+
+    async def update_view(*, view_id, view):
+        return await _client("", team_id).views_update(view_id=view_id, view=view)
+
+    return core.SlackOps(post=post, update=update, ephemeral=ephemeral, open_view=open_view, update_view=update_view)
 
 
 def _slack_error(exc: Exception) -> str:
@@ -269,8 +275,33 @@ async def _on_action(ack: Any, body: dict, action: dict) -> None:
     await handler(ack, body, action)
 
 
+async def _handle_view(ack: Any, body: dict) -> None:
+    team_id = (body.get("team") or {}).get("id") or ""
+    payload, follow = await core.handle_view_submission(body, store=STORE, slack=_slack_ops(team_id),
+                                                        inject=_inject, authorize=_authorize)
+    await (ack(**payload) if payload else ack())
+    if follow is not None:
+        logger.info("a2ui-slack: modal submit -> %s", await follow())
+
+
+async def _on_view(ack: Any, body: dict) -> None:
+    """``view_submission`` trampoline for A2UI modals (callback_id ``a2ui:modal``), reload-safe like
+    :func:`_on_action`."""
+    mod = sys.modules.get(__name__)
+    handler = getattr(mod, "_handle_view", None) if mod is not None else None
+    if handler is None:
+        await ack()
+        return
+    await handler(ack, body)
+
+
 def _wire(app: Any, adapter: Any) -> None:
     _rt.app, _rt.adapter = app, adapter
+    try:
+        # The documented native slack_bolt AsyncApp: register the modal submit listener.
+        app.view(MODAL_CALLBACK)(_on_view)
+    except Exception:
+        logger.warning("a2ui-slack: could not register the modal submit handler", exc_info=True)
     try:
         _rt.loop = asyncio.get_running_loop()
     except RuntimeError:

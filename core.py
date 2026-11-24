@@ -20,7 +20,9 @@ from typing import Any, Awaitable, Callable, Optional
 from . import catalog as _catalog
 from . import validate
 from .functions import set_path
-from .renderer import (BUTTON_ACTION, INPUT_ACTION, TAB_ACTION, apply_state_values, clip, esc, plain, press_failures, render_surface,
+from .renderer import (BUTTON_ACTION, INPUT_ACTION, MODAL_ACTION, TAB_ACTION, action_refs, apply_state_values,
+                       blocking_failures,
+                       render_modal, clip, esc, plain, press_failures, render_surface,
                        resolve_action_ex)
 
 MAX_COMPONENTS = 300
@@ -235,6 +237,8 @@ class SlackOps:
     post: SlackCall        # (channel, thread_ts, text, blocks) -> {"ts", "channel"}
     update: SlackCall      # (channel, ts, text, blocks) -> {}
     ephemeral: SlackCall   # (channel, user, text, thread_ts) -> {}
+    open_view: Optional[SlackCall] = None    # (trigger_id, view) -> {"view": {...}}
+    update_view: Optional[SlackCall] = None  # (view_id, view) -> {}
 
 
 async def commit(store: SurfaceStore, session: Session, work: dict, slack: SlackOps,
@@ -261,8 +265,8 @@ async def commit(store: SurfaceStore, session: Session, work: dict, slack: Slack
             results.append({"surfaceId": key.split(":", 1)[1], "op": "deleted"})
             continue
         rendered = render_record(rec)
-        rec["inputs"], rec["buttons"], rec["tabs"], rec["live"] = (rendered.inputs, rendered.buttons,
-                                                                   rendered.tabs, rendered.live)
+        rec["inputs"], rec["buttons"], rec["tabs"], rec["live"], rec["modals"] = (
+            rendered.inputs, rendered.buttons, rendered.tabs, rendered.live, rendered.modals)
         if rec.get("ts"):
             await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
             op = "updated"
@@ -364,7 +368,7 @@ async def refresh(store: SurfaceStore, key: str, rec: dict, slack: SlackOps) -> 
     rendered = render_record(rec)
     if not rec.get("frozen"):
         rec["inputs"], rec["buttons"] = rendered.inputs, rendered.buttons
-    rec["tabs"], rec["live"] = rendered.tabs, rendered.live
+    rec["tabs"], rec["live"], rec["modals"] = rendered.tabs, rendered.live, rendered.modals
     store.put(key, rec)
     if rec.get("ts"):
         await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
@@ -381,6 +385,11 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
     """Everything after ``ack()``. Returns a short outcome code (tests and logs)."""
     channel, ts, thread_ts, user_id = _origin(body)
     action_id = str(action.get("action_id") or "")
+    if isinstance(body.get("view"), dict) and (body.get("container") or {}).get("type", "view") == "view":
+        return await _handle_view_action(body, action, store=store, slack=slack, inject=inject,
+                                         authorize=authorize)
+    if action_id.startswith(MODAL_ACTION):
+        return await _open_modal(body, action, store=store, slack=slack, authorize=authorize)
     if action_id.startswith(TAB_ACTION):
         return await _handle_tab(body, action, store=store, slack=slack)
     if action_id.startswith(INPUT_ACTION):
@@ -423,6 +432,18 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
                               text=clip("Please fix the form first:\n" + "\n".join(lines), 3000))
         return "checks_failed"
     ui.pop("checkErrors", None)
+    label = next((el.get("text", {}).get("text") for blk in (body.get("message") or {}).get("blocks") or []
+                  if blk.get("type") == "actions" for el in blk.get("elements") or [] if el.get("action_id") == action_id),
+                 None)
+    return await _dispatch(rec, key, component_id, scope, user_id, label, store=store, slack=slack, inject=inject,
+                           channel=channel, thread_ts=thread_ts)
+
+
+async def _dispatch(rec: dict, key: str, component_id: str, scope: str, user_id: str, label: Optional[str], *,
+                    store: SurfaceStore, slack: SlackOps, inject: Callable[[str, str], bool],
+                    channel: str, thread_ts: str) -> str:
+    """Send a pressed Button's ``action`` to the agent and freeze the card (shared by card
+    buttons, modal buttons and modal submit)."""
     a2ui_action, action_errors = resolve_action_ex(rec, component_id, scope)
     if action_errors:
         # Action pipeline failure: dispatch nothing, report the error (A2UI v1.0 "Failure Propagation").
@@ -444,10 +465,7 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
         await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
                               text="Could not deliver this to the agent (check plugins.entries.a2ui-slack.allow_gateway_injection and the gateway log).")
         return "inject_failed"
-    label = next((el.get("text", {}).get("text") for blk in (body.get("message") or {}).get("blocks") or []
-                  if blk.get("type") == "actions" for el in blk.get("elements") or [] if el.get("action_id") == action_id),
-                 a2ui_action["name"])
-    rec["footer"] = f"✅ <@{user_id}> → *{esc(str(label))}* · sent to the agent"
+    rec["footer"] = f"✅ <@{user_id}> → *{esc(str(label or a2ui_action['name']))}* · sent to the agent"
     store.put(key, rec)
     try:
         await refresh(store, key, rec, slack)
@@ -516,3 +534,185 @@ async def _handle_input(body: dict, action: dict, *, store: SurfaceStore, slack:
     if task is not None and throttle is IMMEDIATE:
         await task
     return "live_update" if task is not None else "coalesced"
+
+
+# --- modals: views.open, block actions inside the view, view_submission ---------------
+
+def _modal_meta(rec_key: str, modal: str, scope: str, index: Any) -> str:
+    return json.dumps({"k": rec_key, "m": modal, "p": scope, "i": index}, separators=(",", ":"))
+
+
+def _view_record(body: dict, store: SurfaceStore) -> Optional[tuple[str, dict, dict]]:
+    view = body.get("view") or {}
+    try:
+        meta = json.loads(view.get("private_metadata") or "{}")
+    except ValueError:
+        return None
+    rec = store.get(str(meta.get("k") or "")) if meta.get("k") else None
+    if rec is None or not meta.get("m"):
+        return None
+    return str(meta["k"]), rec, meta
+
+
+def _modal(rec: dict, meta: dict, **kw: Any):
+    return render_modal(rec, str(meta["m"]), str(meta.get("p") or ""), meta.get("i"),
+                        metadata=_modal_meta(meta["k"], meta["m"], meta.get("p") or "", meta.get("i")), **kw)
+
+
+async def _open_modal(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps,
+                      authorize: Callable[[dict, str], Optional[str]]) -> str:
+    """A Modal trigger was pressed: open the modal content as a Slack modal (``views.open``)."""
+    channel, ts, thread_ts, user_id = _origin(body)
+    found = store.find_by_message(channel, ts)
+    if found is None:
+        return "unknown_card"
+    key, rec = found
+    refusal = authorize(rec.get("authority") or {}, user_id)
+    if refusal:
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None, text=refusal)
+        return "refused"
+    if rec.get("frozen"):
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text="An answer was already sent. Wait for the agent to update the card.")
+        return "already_sent"
+    info = (rec.get("modals") or {}).get(str(action.get("action_id") or "")) or {}
+    if not info:
+        return "ignored"
+    apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, _state_values(body))
+    rec.setdefault("ui", {}).pop("checkErrors", None)
+    store.put(key, rec)
+    meta = {"k": key, "m": info["modal"], "p": info.get("scope") or "", "i": info.get("index")}
+    if slack.open_view is None or not body.get("trigger_id"):
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text="This card's dialog cannot be opened here.")
+        return "no_modal"
+    await slack.open_view(trigger_id=body["trigger_id"], view=_modal(rec, meta).view)
+    return "modal_opened"
+
+
+def _modal_failures(rec: dict, meta: dict, component_id: Optional[str], scope: str = "") -> dict:
+    refs = action_refs(rec, component_id, scope) if component_id else None
+    return blocking_failures(_modal(rec, meta, validate=True).check_failures, component_id, scope, refs)
+
+
+async def _update_view(slack: SlackOps, body: dict, view: dict) -> None:
+    if slack.update_view is not None:
+        await slack.update_view(view_id=(body.get("view") or {}).get("id"), view=view)
+
+
+async def _handle_view_action(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps,
+                              inject: Callable[[str, str], bool],
+                              authorize: Callable[[dict, str], Optional[str]]) -> str:
+    """Tabs, live inputs and buttons inside an open A2UI modal (``views.update``)."""
+    found = _view_record(body, store)
+    if found is None:
+        return "unknown_card"
+    key, rec, meta = found
+    user_id = (body.get("user") or {}).get("id") or ""
+    action_id = str(action.get("action_id") or "")
+    if rec.get("frozen"):
+        return "already_sent"
+    view_state = ((body.get("view") or {}).get("state") or {}).get("values") or {}
+    current = _modal(rec, meta)
+    apply_state_values(rec.setdefault("dataModel", {}), current.inputs, view_state)
+    ui = rec.setdefault("ui", {})
+    if action_id.startswith(TAB_ACTION):
+        tab = current.tabs.get(action_id) or {}
+        index = tab.get("index")
+        if index is None:
+            try:
+                index = int(((action.get("selected_option") or {}).get("value")) or 0)
+            except (TypeError, ValueError):
+                index = 0
+        if tab.get("inst") is not None:
+            ui.setdefault("tabs", {})[tab["inst"]] = int(index)
+        store.put(key, rec)
+        await _update_view(slack, body, _modal(rec, meta).view)
+        return "tab_switched"
+    if action_id.startswith(INPUT_ACTION):
+        if str(action.get("block_id") or "") not in current.live and not ui.get("checkErrors"):
+            store.put(key, rec)
+            return "ignored"
+        if ui.get("checkErrors"):
+            fresh = _modal(rec, meta, validate=True).check_failures
+            still = {i: fresh[i]["failures"] for i in ui["checkErrors"] if i in fresh}
+            if still:
+                ui["checkErrors"] = still
+            else:
+                ui.pop("checkErrors", None)
+        store.put(key, rec)
+        await _update_view(slack, body, _modal(rec, meta).view)
+        return "live_update"
+    if not action_id.startswith(BUTTON_ACTION):
+        return "ignored"
+    refusal = authorize(rec.get("authority") or {}, user_id)
+    if refusal:
+        await _update_view(slack, body, _modal(rec, meta, notice=refusal).view)
+        return "refused"
+    info = current.buttons.get(action_id) or {}
+    component_id, scope = str(info.get("component") or ""), str(info.get("scope") or "")
+    failures = _modal_failures(rec, meta, component_id, scope)
+    if failures:
+        ui["checkErrors"] = failures
+        store.put(key, rec)
+        await _update_view(slack, body, _modal(rec, meta).view)
+        return "checks_failed"
+    ui.pop("checkErrors", None)
+    outcome = await _dispatch(rec, key, component_id, scope, user_id, None, store=store, slack=slack, inject=inject,
+                              channel=rec.get("channel") or "", thread_ts=rec.get("thread_ts") or "")
+    if outcome == "injected":
+        await _update_view(slack, body, _modal(rec, meta, notice="✅ Sent to the agent.").view)
+    return outcome
+
+
+async def handle_view_submission(body: dict, *, store: SurfaceStore, slack: SlackOps,
+                                 inject: Callable[[str, str], bool],
+                                 authorize: Callable[[dict, str], Optional[str]]
+                                 ) -> tuple[Optional[dict], Optional[Callable[[], Awaitable[str]]]]:
+    """A modal's Submit: returns ``(ack payload, follow-up)``. The ack must go out within three
+    seconds, so validation happens here and the agent turn is started by the follow-up.
+
+    Failing ``@checks`` on input blocks answer ``response_action: errors`` (Slack shows them under
+    each field); other failures (a checkbox, the submit button's own checks) re-render the view
+    with inline messages (``response_action: update``)."""
+    found = _view_record(body, store)
+    if found is None:
+        return {"response_action": "errors", "errors": {}}, None
+    key, rec, meta = found
+    user_id = (body.get("user") or {}).get("id") or ""
+    refusal = authorize(rec.get("authority") or {}, user_id)
+    if refusal or rec.get("frozen"):
+        text = refusal or "An answer was already sent. Wait for the agent to update the card."
+        return {"response_action": "update", "view": _modal(rec, meta, notice=text).view}, None
+    current = _modal(rec, meta)
+    view_state = ((body.get("view") or {}).get("state") or {}).get("values") or {}
+    apply_state_values(rec.setdefault("dataModel", {}), current.inputs, view_state)
+    submit = current.submit or {}
+    failures = _modal_failures(rec, meta, submit.get("component"), str(submit.get("scope") or ""))
+    ui = rec.setdefault("ui", {})
+    if failures:
+        input_blocks = {b.get("block_id") for b in current.view["blocks"] if b.get("type") == "input"}
+        checked = _modal(rec, meta, validate=True).check_failures
+        by_block = {checked[i]["block_id"]: fs for i, fs in failures.items() if i in checked}
+        store.put(key, rec)
+        if by_block and set(by_block) <= input_blocks and len(by_block) == len(failures):
+            return {"response_action": "errors", "errors": {
+                bid: clip("; ".join(str(f.get("message") or "Invalid value") for f in fs), 150)
+                for bid, fs in by_block.items()}}, None
+        ui["checkErrors"] = failures
+        store.put(key, rec)
+        return {"response_action": "update", "view": _modal(rec, meta).view}, None
+    ui.pop("checkErrors", None)
+    store.put(key, rec)
+
+    async def follow() -> str:
+        latest = store.get(key) or rec
+        latest["dataModel"] = rec["dataModel"]
+        if not submit:
+            await refresh(store, key, latest, slack)  # "Done": values folded, nothing sent
+            return "modal_saved"
+        return await _dispatch(latest, key, str(submit["component"]), str(submit.get("scope") or ""), user_id,
+                               submit.get("label"), store=store, slack=slack, inject=inject,
+                               channel=latest.get("channel") or "", thread_ts=latest.get("thread_ts") or "")
+
+    return None, follow

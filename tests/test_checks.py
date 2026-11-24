@@ -126,3 +126,13 @@ def test_template_button_checks_use_item_scope(renderer):
         {"id": "l", "component": "Text", "text": "Buy"}]}
     assert set(renderer.press_failures(surface, "row", "/items/0")) == {"row@/items/0"}
     assert renderer.press_failures(surface, "row", "/items/1") == {}
+
+
+def test_only_inputs_the_action_sends_block_it(renderer):
+    surface = json.loads(json.dumps(form()[0]["createSurface"]))
+    surface["components"].append({"id": "cancel", "component": "Button", "child": "gol",
+                                  "action": {"event": {"name": "cancel"}}})
+    assert renderer.press_failures(surface, "cancel") == {}          # sends nothing: not blocked
+    assert set(renderer.press_failures(surface, "go")) == {"name", "email", "go"}
+    surface["sendDataModel"] = True                                    # sends everything
+    assert set(renderer.press_failures(surface, "cancel")) == {"name", "email"}

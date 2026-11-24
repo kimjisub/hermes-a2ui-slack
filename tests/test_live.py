@@ -94,6 +94,7 @@ def test_live_revalidation_clears_fixed_errors(core, tmp_path):
     surface = order_surface()
     surface["components"][4]["@checks"] = [{"condition": {"@call": "required", "args": {"value": {"@path": "/note"}}},
                                             "message": "Add a note"}]
+    surface["components"][6]["action"]["event"]["context"] = {"note": {"@path": "/note"}}
     store = core.SurfaceStore(tmp_path / "s.json")
     sess = core.Session("slack", "C1", "1.0", "sk", "U1", "Ada")
     updates = []
