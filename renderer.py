@@ -42,8 +42,8 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import catalog as _catalog
-from .functions import (Evaluator, Scope, get_path, join_path, pointer_tokens, safe_url, set_path,  # noqa: F401
-                        to_bool, to_text)
+from .functions import (Evaluator, Scope, check_results, get_path, join_path, pointer_tokens,  # noqa: F401
+                        safe_url, set_path, to_bool, to_text)
 
 MAX_BLOCKS = 50
 MAX_SECTION_TEXT = 3000
@@ -105,6 +105,8 @@ class Rendered:
     warnings: list[str] = field(default_factory=list)
     # A2UI renderer errors ({"code", "message"}), e.g. EXPRESSION_ERROR from a failing binding
     errors: list[dict] = field(default_factory=list)
+    # instance id -> {"failures": [ValidationResult], "block_id", "component", "scope"} (validate=True)
+    check_failures: dict[str, dict] = field(default_factory=dict)
 
 
 # --- data model and dynamic values (see functions.py) -------------------------------
@@ -191,7 +193,8 @@ def _safe_id(prefix: str, raw: str) -> str:
 # --- renderer -----------------------------------------------------------------------
 
 class _Renderer:
-    def __init__(self, surface: dict, interactive: bool, mode: str = "message", safe: bool = False):
+    def __init__(self, surface: dict, interactive: bool, mode: str = "message", safe: bool = False,
+                 validate: bool = False):
         self.surface_id = str(surface.get("surfaceId") or "surface")
         comps = surface.get("components") or []
         if isinstance(comps, dict):
@@ -208,6 +211,11 @@ class _Renderer:
         self.mode = mode          # "message" or "modal" (views cannot use every message block)
         self.safe = safe          # conservative output (retry after Slack rejected rich blocks)
         self._tables = 0
+        ui = surface.get("ui") if isinstance(surface.get("ui"), dict) else {}
+        self.ui = ui
+        self.validate = validate        # evaluate @checks of every rendered component (button press)
+        self.check_errors = ui.get("checkErrors") if isinstance(ui.get("checkErrors"), dict) else {}
+        self.check_failures: dict[str, dict] = {}
         self.blocks: list[Block] = []
         self.inputs: dict[str, dict[str, str]] = {}
         self.buttons: dict[str, dict[str, str]] = {}
@@ -244,7 +252,8 @@ class _Renderer:
             self.blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": "_(empty)_"}]}]
         joined = " · ".join(" ".join(x.split()) for x in self.fallback if x and x.strip())
         text = clip(joined or "A2UI card", MAX_FALLBACK_TEXT)
-        return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings, list(self.ev.errors))
+        return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings, list(self.ev.errors),
+                        check_failures=self.check_failures)
 
     def children_of(self, comp: dict, ctx: Ctx) -> list[tuple[str, Ctx]]:
         kids = comp.get("children")
@@ -497,6 +506,25 @@ class _Renderer:
             button["style"] = "danger"
         self.buttons[action_id] = {"component": cid, "scope": ctx.path}
         self.blocks.append({"type": "actions", "elements": [button], "_merge": True})
+        self._checks(comp, ctx, inst, None)
+
+    def _checks(self, comp: dict, ctx: Ctx, inst: str, block_id: Optional[str]) -> None:
+        """``@checks`` of a rendered component: evaluate them (when validating a press) and show the
+        failures recorded by the last press as a context line right under the component."""
+        checks = comp.get("@checks")
+        if not isinstance(checks, list) or not checks:
+            return
+        if self.validate:
+            failures = check_results(checks, self.ev, ctx)
+            if failures:
+                self.check_failures[inst] = {"failures": failures, "block_id": block_id,
+                                             "component": str(comp.get("id")), "scope": ctx.path}
+        shown = (self.check_errors or {}).get(inst)
+        if shown:
+            icon = {"warning": "⚠️", "info": "ℹ️"}
+            text = "\n".join(f"{icon.get(f.get('severity'), '❗')} {esc(str(f.get('message') or 'Invalid value'))}"
+                             for f in shown)
+            self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(text, MAX_SECTION_TEXT)}]})
 
     def _value_path(self, comp: dict, ctx: Ctx, key: str = "value") -> Optional[str]:
         val = comp.get(key)
@@ -523,6 +551,7 @@ class _Renderer:
         path = self._value_path(comp, ctx, path_key)
         if path:
             self.inputs[block_id] = {"action_id": element["action_id"], "path": path, "kind": kind}
+        self._checks(comp, ctx, inst, block_id)
 
     def c_TextField(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or cid
@@ -568,6 +597,7 @@ class _Renderer:
         path = self._value_path(comp, ctx)
         if path:
             self.inputs[block_id] = {"action_id": el["action_id"], "path": path, "kind": "bool"}
+        self._checks(comp, ctx, inst, block_id)
 
     def c_ChoicePicker(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label") or comp.get("description"), ctx) or "Choose"
@@ -743,11 +773,11 @@ class _Renderer:
 
 
 def render_surface(surface: dict, *, interactive: bool = True, footer: Optional[str] = None,
-                   safe: bool = False) -> Rendered:
+                   safe: bool = False, validate: bool = False) -> Rendered:
     """Render one A2UI surface. ``interactive=False`` drops buttons and shows inputs as text
     (a card whose answer is in flight). ``footer`` (mrkdwn) is appended as a context line."""
     try:
-        rendered = _Renderer(surface if isinstance(surface, dict) else {}, interactive, safe=safe).run()
+        rendered = _Renderer(surface if isinstance(surface, dict) else {}, interactive, safe=safe, validate=validate).run()
     except Exception as exc:  # pragma: no cover - last-resort degrade
         rendered = Rendered([{"type": "section", "text": {"type": "mrkdwn", "text": "⚠️ Could not render this A2UI card"}}],
                             "A2UI card", warnings=[f"render failed: {exc}"])
@@ -844,3 +874,21 @@ def block_kit_builder_url(blocks: list[Block]) -> str:
     from urllib.parse import quote
     return "https://app.slack.com/block-kit-builder/#" + quote(json.dumps({"blocks": blocks}, ensure_ascii=False,
                                                                           separators=(",", ":")), safe="")
+
+
+def press_failures(surface: dict, component_id: str, scope: str = "") -> dict[str, list[dict]]:
+    """``@checks`` that block a press of *component_id*: failing checks (severity ``error``) of every
+    rendered input, plus the button's own checks. ``{instance id: [ValidationResult]}``; empty = go.
+
+    A2UI disables a button whose checks fail; Slack buttons cannot be disabled, so the press is
+    intercepted instead and the failures are shown inline (``surface["ui"]["checkErrors"]``)."""
+    rendered = render_surface(surface, validate=True)
+    button_inst = component_id if not scope else f"{component_id}@{scope}"
+    out: dict[str, list[dict]] = {}
+    for inst, info in rendered.check_failures.items():
+        if info.get("block_id") is None and inst != button_inst:
+            continue  # another button's checks do not block this press
+        blocking = [f for f in info["failures"] if (f.get("severity") or "error") == "error"]
+        if blocking:
+            out[inst] = info["failures"]
+    return out

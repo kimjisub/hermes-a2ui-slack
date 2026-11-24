@@ -19,7 +19,8 @@ from typing import Any, Awaitable, Callable, Optional
 from . import catalog as _catalog
 from . import validate
 from .functions import set_path
-from .renderer import BUTTON_ACTION, apply_state_values, clip, esc, plain, render_surface, resolve_action_ex
+from .renderer import (BUTTON_ACTION, apply_state_values, clip, esc, plain, press_failures, render_surface,
+                       resolve_action_ex)
 
 MAX_COMPONENTS = 300
 MAX_PAYLOAD_CHARS = 100_000
@@ -322,6 +323,25 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
     component_id = str(value.get("c") or (rec.get("buttons") or {}).get(action_id, {}).get("component") or "")
     scope = str(value.get("p") or (rec.get("buttons") or {}).get(action_id, {}).get("scope") or "")
     apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, (body.get("state") or {}).get("values") or {})
+    failures = press_failures(rec, component_id, scope)
+    ui = rec.setdefault("ui", {})
+    if failures:
+        # Checks failed: keep the card interactive, show the messages inline and privately, inject nothing.
+        ui["checkErrors"] = failures
+        store.put(key, rec)
+        rendered = render_surface(rec)
+        rec["inputs"], rec["buttons"] = rendered.inputs, rendered.buttons
+        store.put(key, rec)
+        try:
+            await slack.update(channel=channel, ts=ts, text=rendered.text, blocks=rendered.blocks)
+        except Exception:
+            pass
+        lines = [f"• {f.get('message') or 'Invalid value'}" for fs in failures.values() for f in fs
+                 if (f.get("severity") or "error") == "error"]
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text=clip("Please fix the form first:\n" + "\n".join(lines), 3000))
+        return "checks_failed"
+    ui.pop("checkErrors", None)
     a2ui_action, action_errors = resolve_action_ex(rec, component_id, scope)
     if action_errors:
         # Action pipeline failure: dispatch nothing, report the error (A2UI v1.0 "Failure Propagation").
