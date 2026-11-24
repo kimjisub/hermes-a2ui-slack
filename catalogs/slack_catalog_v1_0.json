@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kimjisub/hermes-a2ui-slack/catalogs/slack/v1/catalog.json",
+  "protocolVersion": "1.0",
+  "title": "hermes-a2ui-slack Slack catalog",
+  "description": "Slack-native additions to the A2UI v1.0 basic catalog: a Table component and Slack-side functions. Mix it per component with @catalogId or per function call with catalogId.",
+  "catalogId": "https://github.com/kimjisub/hermes-a2ui-slack/catalogs/slack/v1/catalog.json",
+  "instructions": "Use Table for tabular data (rendered as a native Slack table block, max 100 rows x 20 columns). Use notify / copyText as Button actions or through callRendererFunction.",
+  "components": {
+    "Table": {
+      "type": "object",
+      "description": "A data table rendered as a Slack table block.",
+      "properties": {
+        "component": {"const": "Table"},
+        "columns": {
+          "type": "array",
+          "description": "Column headers, left to right.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {"$ref": "common_types.json#/$defs/DynamicString"},
+              "key": {"type": "string", "description": "Property of each row object to show in this column (when rows are objects)."},
+              "align": {"type": "string", "enum": ["left", "center", "right"], "default": "left"}
+            },
+            "required": ["label"],
+            "additionalProperties": false
+          }
+        },
+        "rows": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "An array of rows: each row an array of cell values, or an object read through the columns' keys."
+        }
+      },
+      "required": ["component", "columns", "rows"]
+    }
+  },
+  "functions": {
+    "notify": {
+      "type": "object",
+      "description": "Shows a short notice to the user in the conversation. Only the user sees it (a Slack ephemeral message).",
+      "returnType": "void",
+      "allowedCallers": "rendererOrAgent",
+      "properties": {
+        "@call": {"const": "notify"},
+        "args": {
+          "type": "object",
+          "properties": {
+            "message": {"$ref": "common_types.json#/$defs/DynamicString", "description": "The notice text (Slack mrkdwn)."}
+          },
+          "required": ["message"],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": ["@call", "args"]
+    },
+    "copyText": {
+      "type": "object",
+      "description": "Offers text for copying. Slack has no clipboard API, so the text is shown in a code block the user can copy with one click (privately when triggered by a button, in the thread when called by the agent).",
+      "returnType": "void",
+      "allowedCallers": "rendererOrAgent",
+      "properties": {
+        "@call": {"const": "copyText"},
+        "args": {
+          "type": "object",
+          "properties": {
+            "text": {"$ref": "common_types.json#/$defs/DynamicString", "description": "The text to copy."},
+            "label": {"$ref": "common_types.json#/$defs/DynamicString", "description": "Optional line shown above the code block."}
+          },
+          "required": ["text"],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": ["@call", "args"]
+    },
+    "getDataModel": {
+      "type": "object",
+      "description": "Returns the surface's current data model (or the value at path), including input values folded in by the latest button press.",
+      "returnType": "any",
+      "allowedCallers": "agentOnly",
+      "properties": {
+        "@call": {"const": "getDataModel"},
+        "args": {
+          "type": "object",
+          "properties": {
+            "path": {"type": "string", "description": "JSON Pointer inside the data model. Defaults to '/'."}
+          },
+          "unevaluatedProperties": false
+        }
+      },
+      "required": ["@call"]
+    }
+  },
+  "$defs": {
+    "anyComponent": {"oneOf": [{"$ref": "#/components/Table"}], "discriminator": {"propertyName": "component"}},
+    "anyFunction": {"oneOf": [{"$ref": "#/functions/notify"}, {"$ref": "#/functions/copyText"}, {"$ref": "#/functions/getDataModel"}]}
+  }
+}

@@ -32,9 +32,19 @@ def plugin():
 
 @pytest.fixture(scope="session")
 def renderer(plugin):
-    return sys.modules[PKG + ".renderer"]
+    return importlib.import_module(PKG + ".renderer")
 
 
 @pytest.fixture(scope="session")
 def core(plugin):
-    return sys.modules[PKG + ".core"]
+    return importlib.import_module(PKG + ".core")
+
+
+@pytest.fixture(scope="session")
+def functions(plugin):
+    return importlib.import_module(PKG + ".functions")
+
+
+@pytest.fixture(scope="session")
+def catalog(plugin):
+    return importlib.import_module(PKG + ".catalog")

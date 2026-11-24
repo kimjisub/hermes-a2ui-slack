@@ -41,6 +41,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from . import catalog as _catalog
+from .functions import (Evaluator, Scope, get_path, join_path, pointer_tokens, safe_url, set_path,  # noqa: F401
+                        to_bool, to_text)
+
 MAX_BLOCKS = 50
 MAX_SECTION_TEXT = 3000
 MAX_HEADER_TEXT = 150
@@ -60,21 +64,27 @@ BUTTON_ACTION = ACTION_PREFIX + "btn:"
 INPUT_ACTION = ACTION_PREFIX + "in:"
 BLOCK_PREFIX = ACTION_PREFIX + "b:"
 
+# Every icon name of the v1.0 basic catalog, plus a few common snake_case aliases.
 _ICONS = {
-    "check": "✅", "check_circle": "✅", "close": "❌", "cancel": "❌", "error": "⛔", "warning": "⚠️",
-    "info": "ℹ️", "help": "❓", "mail": "✉️", "email": "✉️", "phone": "📞", "call": "📞",
-    "calendar_today": "📅", "calendar": "📅", "event": "📅", "schedule": "⏰", "alarm": "⏰",
-    "person": "👤", "account_circle": "👤", "group": "👥", "home": "🏠", "search": "🔍",
-    "settings": "⚙️", "star": "⭐", "favorite": "❤️", "delete": "🗑️", "edit": "✏️", "add": "➕",
-    "remove": "➖", "send": "📨", "share": "🔗", "link": "🔗", "lock": "🔒", "lockOpen": "🔓",
-    "location_on": "📍", "locationOn": "📍", "place": "📍", "attach_file": "📎", "attachFile": "📎",
-    "payment": "💳", "shopping_cart": "🛒", "shoppingCart": "🛒", "notifications": "🔔",
-    "camera": "📷", "photo": "🖼️", "upload": "⬆️", "download": "⬇️", "refresh": "🔄",
-    "pause": "⏸️", "play": "▶️", "stop": "⏹️", "money": "💰", "attach_money": "💰",
+    "accountCircle": "👤", "add": "➕", "arrowBack": "⬅️", "arrowForward": "➡️", "attachFile": "📎",
+    "calendarToday": "📅", "call": "📞", "camera": "📷", "check": "✅", "close": "❌", "delete": "🗑️",
+    "download": "⬇️", "edit": "✏️", "event": "📅", "error": "⛔", "fastForward": "⏩", "favorite": "❤️",
+    "favoriteOff": "🤍", "folder": "📁", "help": "❓", "home": "🏠", "info": "ℹ️", "locationOn": "📍",
+    "lock": "🔒", "lockOpen": "🔓", "mail": "✉️", "menu": "☰", "moreVert": "⋮", "moreHoriz": "⋯",
+    "notificationsOff": "🔕", "notifications": "🔔", "pause": "⏸️", "payment": "💳", "person": "👤",
+    "phone": "📱", "photo": "🖼️", "play": "▶️", "print": "🖨️", "refresh": "🔄", "rewind": "⏪",
+    "search": "🔍", "send": "📨", "settings": "⚙️", "share": "🔗", "shoppingCart": "🛒", "skipNext": "⏭️",
+    "skipPrevious": "⏮️", "star": "⭐", "starHalf": "🌗", "starOff": "☆", "stop": "⏹️", "upload": "⬆️",
+    "visibility": "👁️", "visibilityOff": "🙈", "volumeDown": "🔉", "volumeMute": "🔈", "volumeOff": "🔇",
+    "volumeUp": "🔊", "warning": "⚠️",
+    # snake_case / extra aliases agents often use
+    "check_circle": "✅", "cancel": "❌", "email": "✉️", "calendar_today": "📅", "calendar": "📅",
+    "schedule": "⏰", "alarm": "⏰", "account_circle": "👤", "group": "👥", "favorite_border": "🤍",
+    "location_on": "📍", "place": "📍", "attach_file": "📎", "shopping_cart": "🛒", "link": "🔗",
+    "remove": "➖", "money": "💰", "attach_money": "💰",
 }
 _TEXT_HEADING = {"h1", "h2"}
 _TEXT_SUBHEADING = {"h3", "h4", "h5", "h6"}
-_UNSET = object()
 
 Block = dict[str, Any]
 
@@ -88,176 +98,13 @@ class Rendered:
     # action_id -> {"component": id, "scope": base path for relative bindings}
     buttons: dict[str, dict[str, str]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # A2UI renderer errors ({"code", "message"}), e.g. EXPRESSION_ERROR from a failing binding
+    errors: list[dict] = field(default_factory=list)
 
 
-# --- JSON pointer / data model ------------------------------------------------------
+# --- data model and dynamic values (see functions.py) -------------------------------
 
-def _unescape(token: str) -> str:
-    return token.replace("~1", "/").replace("~0", "~")
-
-
-def pointer_tokens(path: str) -> list[str]:
-    path = (path or "").strip()
-    if path in ("", "/"):
-        return []
-    return [_unescape(t) for t in path.lstrip("/").split("/")]
-
-
-def join_path(scope: str, path: str) -> str:
-    """Absolute pointer for *path*: absolute paths stand alone; relative ones hang off *scope*."""
-    path = str(path or "")
-    if path.startswith("/"):
-        return path
-    base = (scope or "").rstrip("/")
-    return f"{base}/{path}" if path else (base or "/")
-
-
-def get_path(model: Any, path: str, default: Any = None) -> Any:
-    node = model
-    for token in pointer_tokens(path):
-        if isinstance(node, dict) and token in node:
-            node = node[token]
-        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
-            node = node[int(token)]
-        else:
-            return default
-    return node
-
-
-def set_path(model: dict, path: str, value: Any) -> dict:
-    """Write *value* at *path* in place (``None`` deletes; ``/`` replaces the root). Returns the root."""
-    tokens = pointer_tokens(path)
-    if not tokens:
-        return value if isinstance(value, dict) else ({} if value is None else {"value": value})
-    node: Any = model
-    for i, token in enumerate(tokens[:-1]):
-        nxt = node.get(token) if isinstance(node, dict) else (
-            node[int(token)] if isinstance(node, list) and token.isdigit() and int(token) < len(node) else None)
-        if not isinstance(nxt, (dict, list)):
-            nxt = {}
-            if isinstance(node, dict):
-                node[token] = nxt
-            elif isinstance(node, list) and token.isdigit():
-                while len(node) <= int(token):
-                    node.append(None)
-                node[int(token)] = nxt
-            else:
-                return model
-        node = nxt
-    last = tokens[-1]
-    if isinstance(node, dict):
-        if value is None:
-            node.pop(last, None)
-        else:
-            node[last] = value
-    elif isinstance(node, list) and (last.isdigit() or last == "-"):
-        if last == "-":
-            if value is not None:
-                node.append(value)
-        else:
-            idx = int(last)
-            if value is None:
-                if idx < len(node):
-                    node.pop(idx)
-            else:
-                while len(node) <= idx:
-                    node.append(None)
-                node[idx] = value
-    return model
-
-
-# --- dynamic values -----------------------------------------------------------------
-
-_FMT_RE = re.compile(r"\$\{([^}]*)\}")
-
-
-class _Ctx:
-    def __init__(self, model: dict, scope: str = ""):
-        self.model = model if isinstance(model, dict) else {}
-        self.scope = scope
-        self.index: Optional[int] = None
-
-    def child(self, scope: str, index: int) -> "_Ctx":
-        ctx = _Ctx(self.model, scope)
-        ctx.index = index
-        return ctx
-
-
-def resolve(value: Any, ctx: _Ctx) -> Any:
-    """Resolve an A2UI DynamicValue: literal, ``{"@path"}``, ``{"@call"}``, or v0.8 literal/path forms."""
-    if isinstance(value, dict):
-        if "@path" in value:
-            return get_path(ctx.model, join_path(ctx.scope, value.get("@path")))
-        if "@call" in value:
-            return _call(str(value.get("@call") or ""), value.get("args") or {}, ctx)
-        if "path" in value and len(value) <= 2 and isinstance(value.get("path"), str) and not (
-                set(value) - {"path", "literalString"}):
-            got = get_path(ctx.model, join_path(ctx.scope, value["path"]), _UNSET)
-            return value.get("literalString") if got is _UNSET else got
-        for key in ("literalString", "literalNumber", "literalBoolean", "literalArray"):
-            if key in value:
-                return value[key]
-        return {k: resolve(v, ctx) for k, v in value.items()}
-    if isinstance(value, list):
-        return [resolve(v, ctx) for v in value]
-    return value
-
-
-def _interpolate(template: str, ctx: _Ctx) -> str:
-    def repl(match: re.Match) -> str:
-        expr = match.group(1).strip()
-        if expr.startswith("@index"):
-            off = re.search(r"offset\s*:\s*(-?\d+)", expr)
-            return str((ctx.index or 0) + (int(off.group(1)) if off else 0)) if ctx.index is not None else ""
-        if re.fullmatch(r"[A-Za-z_~/0-9.\-]+", expr):
-            return to_text(get_path(ctx.model, join_path(ctx.scope, expr), ""))
-        return match.group(0)
-    return _FMT_RE.sub(repl, template)
-
-
-def _call(name: str, args: dict, ctx: _Ctx) -> Any:
-    args = args if isinstance(args, dict) else {}
-    val = resolve(args.get("value"), ctx)
-    if name == "formatString":
-        return _interpolate(str(val if val is not None else ""), ctx)
-    if name == "@index":
-        off = resolve(args.get("offset"), ctx)
-        return (ctx.index or 0) + (int(off) if isinstance(off, (int, float)) else 0)
-    if name in ("formatNumber", "formatCurrency"):
-        if isinstance(val, (int, float)):
-            decimals = resolve(args.get("decimals"), ctx)
-            text = f"{val:,.{int(decimals)}f}" if isinstance(decimals, (int, float)) else f"{val:,}"
-            cur = resolve(args.get("currency"), ctx)
-            return f"{text} {cur}" if name == "formatCurrency" and cur else text
-        return to_text(val)
-    if name == "pluralize":
-        count = resolve(args.get("count", args.get("value")), ctx)
-        forms = {k: resolve(v, ctx) for k, v in args.items() if k not in ("count", "value")}
-        key = "one" if count == 1 else ("zero" if count == 0 and "zero" in forms else "other")
-        return to_text(forms.get(key, forms.get("other", count)))
-    if name == "not":
-        return not bool(val)
-    if name in ("and", "or"):
-        vals = [bool(resolve(v, ctx)) for v in (args.get("values") or [])]
-        return all(vals) if name == "and" else any(vals)
-    if name == "required":
-        return val not in (None, "", [], {})
-    # formatDate and every validation/unknown function: best effort, show the input as-is.
-    return val
-
-
-def to_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float, str)):
-        return str(value)
-    try:
-        return json.dumps(value, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return str(value)
-
+Ctx = Scope  # a render scope: base path for relative bindings + list-template index
 
 # --- text helpers -------------------------------------------------------------------
 
@@ -349,6 +196,9 @@ class _Renderer:
             if isinstance(comp, dict) and comp.get("id") is not None:
                 self.components[str(comp["id"])] = comp
         self.model = surface.get("dataModel") if isinstance(surface.get("dataModel"), dict) else {}
+        # A surface without a catalogId renders against the basic catalog (lenient; see README).
+        self.catalog_id = str(surface.get("catalogId") or _catalog.BASIC_CATALOG_ID)
+        self.ev = Evaluator(self.model, catalog_id=self.catalog_id)
         self.interactive = interactive
         self.blocks: list[Block] = []
         self.inputs: dict[str, dict[str, str]] = {}
@@ -367,8 +217,8 @@ class _Renderer:
         self._ids.add(uid)
         return uid
 
-    def _inst(self, comp_id: str, ctx: _Ctx) -> str:
-        return comp_id if ctx.index is None else f"{comp_id}@{ctx.scope}"
+    def _inst(self, comp_id: str, ctx: Ctx) -> str:
+        return comp_id if ctx.index is None else f"{comp_id}@{ctx.path}"
 
     # entry -------------------------------------------------------------------------
     def run(self) -> Rendered:
@@ -379,16 +229,16 @@ class _Renderer:
         else:
             if root != "root":
                 self.warnings.append("no 'root' component; rendered the first component instead")
-            self.node(root, _Ctx(self.model), 0, set())
+            self.node(root, Ctx(), 0, set())
         self._merge_actions()
         self._enforce_limits()
         if not self.blocks:
             self.blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": "_(empty)_"}]}]
         joined = " · ".join(" ".join(x.split()) for x in self.fallback if x and x.strip())
         text = clip(joined or "A2UI card", MAX_FALLBACK_TEXT)
-        return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings)
+        return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings, list(self.ev.errors))
 
-    def children_of(self, comp: dict, ctx: _Ctx) -> list[tuple[str, _Ctx]]:
+    def children_of(self, comp: dict, ctx: Ctx) -> list[tuple[str, Ctx]]:
         kids = comp.get("children")
         if isinstance(kids, dict) and "explicitList" in kids:  # v0.8
             kids = kids["explicitList"]
@@ -398,7 +248,7 @@ class _Renderer:
         if isinstance(kids, list):
             return [(str(k), ctx) for k in kids if isinstance(k, (str, int))]
         if isinstance(kids, dict) and kids.get("componentId"):
-            base = join_path(ctx.scope, str(kids.get("path") or ""))
+            base = join_path(ctx.path, str(kids.get("path") or ""))
             items = get_path(self.model, base)
             out = []
             if isinstance(items, list):
@@ -411,9 +261,9 @@ class _Renderer:
         child = comp.get("child")
         return [(str(child), ctx)] if child is not None else []
 
-    def node(self, comp_id: str, ctx: _Ctx, depth: int, stack: set) -> None:
+    def node(self, comp_id: str, ctx: Ctx, depth: int, stack: set) -> None:
         comp = self.components.get(comp_id)
-        key = (comp_id, ctx.scope)
+        key = (comp_id, ctx.path)
         if comp is None:
             self.warnings.append(f"missing component {comp_id!r}")
             self._context(f"⚠️ missing component `{esc(comp_id)}`")
@@ -440,11 +290,26 @@ class _Renderer:
     def _context(self, mrkdwn: str) -> None:
         self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(mrkdwn, MAX_SECTION_TEXT)}]})
 
-    def _str(self, value: Any, ctx: _Ctx) -> str:
-        return to_text(resolve(value, ctx))
+    def _str(self, value: Any, ctx: Ctx) -> str:
+        return to_text(self.ev.resolve(value, ctx))
+
+    def _a11y(self, comp: dict, ctx: Ctx) -> dict:
+        """``@accessibility`` resolved: ``label`` / ``description`` strings and ``hidden``."""
+        raw = comp.get("@accessibility")
+        if not isinstance(raw, dict):
+            return {"label": "", "description": "", "hidden": False}
+        return {"label": plain(self._str(raw.get("label"), ctx)) if raw.get("label") is not None else "",
+                "description": plain(self._str(raw.get("description"), ctx)) if raw.get("description") is not None else "",
+                "hidden": to_bool(self.ev.resolve(raw.get("hidden"), ctx)) if raw.get("hidden") is not None else False}
+
+    def _fallback(self, comp: dict, ctx: Ctx, text: str) -> None:
+        """Add *text* to the notification / screen-reader fallback, honouring ``@accessibility``."""
+        a11y = self._a11y(comp, ctx)
+        if not a11y["hidden"]:
+            self.fallback.append(a11y["label"] or text)
 
     # layout ------------------------------------------------------------------------
-    def _flatten(self, comp: dict, ctx: _Ctx, depth: int, stack: set) -> None:
+    def _flatten(self, comp: dict, ctx: Ctx, depth: int, stack: set) -> None:
         for kid, kctx in self.children_of(comp, ctx):
             self.node(kid, kctx, depth + 1, stack)
 
@@ -526,7 +391,7 @@ class _Renderer:
         raw = self._str(comp.get("text"), ctx)
         hint = str(comp.get("variant") or comp.get("usageHint") or "body")
         heading = _MD_HEADING.match(raw) if "\n" not in raw.strip() else None
-        self.fallback.append(plain(raw))
+        self._fallback(comp, ctx, plain(raw))
         if hint in _TEXT_HEADING or (heading and len(heading.group(1)) <= 2):
             self.blocks.append({"type": "header", "text": _pt(raw, MAX_HEADER_TEXT)})
         elif hint in _TEXT_SUBHEADING or heading:
@@ -537,7 +402,7 @@ class _Renderer:
         else:
             self.blocks.extend(_section(md_to_mrkdwn(raw)))
 
-    def _icon(self, comp: dict, ctx: _Ctx) -> str:
+    def _icon(self, comp: dict, ctx: Ctx) -> str:
         name = self._str(comp.get("name"), ctx)
         return _ICONS.get(name) or (f":{name}:" if re.fullmatch(r"[a-z0-9_+\-]+", name or "") else "•")
 
@@ -546,7 +411,8 @@ class _Renderer:
 
     def c_Image(self, cid, comp, ctx, depth, stack):
         url = self._str(comp.get("url"), ctx)
-        alt = clip(self._str(comp.get("description"), ctx) or "image", 2000)
+        a11y = self._a11y(comp, ctx)
+        alt = clip(a11y["label"] or a11y["description"] or self._str(comp.get("description"), ctx) or "image", 2000)
         if not url.startswith(("http://", "https://")):
             self._context(f"🖼️ {esc(alt)}")
             return
@@ -565,7 +431,7 @@ class _Renderer:
         self.blocks.extend(_section(f"🔊 <{url}|{label}>" if url.startswith("http") else f"🔊 {label}"))
 
     # interactive -------------------------------------------------------------------
-    def _label_of(self, comp: dict, ctx: _Ctx) -> str:
+    def _label_of(self, comp: dict, ctx: Ctx) -> str:
         if comp.get("label") is not None:
             return self._str(comp.get("label"), ctx)
         child = self.components.get(str(comp.get("child")))
@@ -581,37 +447,41 @@ class _Renderer:
 
     def c_Button(self, cid, comp, ctx, depth, stack):
         label = plain(self._label_of(comp, ctx)) or cid
-        self.fallback.append(f"[{label}]")
+        a11y = self._a11y(comp, ctx)
+        if not a11y["hidden"]:
+            self.fallback.append(f"[{a11y['label'] or label}]")
         if not self.interactive:
             return
         action = comp.get("action") or {}
         inst = self._inst(cid, ctx)
         action_id = self._uid(_safe_id(BUTTON_ACTION, inst))
         button: Block = {"type": "button", "action_id": action_id, "text": _pt(label)}
+        if a11y["label"]:
+            button["accessibility_label"] = clip(a11y["label"], MAX_PLAIN_LABEL)
         call = action.get("functionCall") if isinstance(action, dict) else None
-        if isinstance(call, dict) and call.get("call") == "openUrl":
-            url = self._str((call.get("args") or {}).get("url"), ctx)
-            if url.startswith(("http://", "https://")):
+        if isinstance(call, dict) and (call.get("@call") or call.get("call")) == "openUrl":
+            url = safe_url(self._str((call.get("args") or {}).get("url"), ctx))
+            if url and url.startswith(("http://", "https://")):
                 button["url"] = clip(url, 3000)
-        value = json.dumps({"c": cid, "p": ctx.scope}, ensure_ascii=False, separators=(",", ":"))
+        value = json.dumps({"c": cid, "p": ctx.path}, ensure_ascii=False, separators=(",", ":"))
         button["value"] = value if len(value) <= MAX_BUTTON_VALUE else json.dumps({"c": cid})[:MAX_BUTTON_VALUE]
         style = comp.get("variant") or comp.get("style")
         if style == "primary" or comp.get("primary") is True:
             button["style"] = "primary"
         elif style == "danger":
             button["style"] = "danger"
-        self.buttons[action_id] = {"component": cid, "scope": ctx.scope}
+        self.buttons[action_id] = {"component": cid, "scope": ctx.path}
         self.blocks.append({"type": "actions", "elements": [button], "_merge": True})
 
-    def _value_path(self, comp: dict, ctx: _Ctx, key: str = "value") -> Optional[str]:
+    def _value_path(self, comp: dict, ctx: Ctx, key: str = "value") -> Optional[str]:
         val = comp.get(key)
         if isinstance(val, dict) and isinstance(val.get("@path"), str):
-            return join_path(ctx.scope, val["@path"])
+            return join_path(ctx.path, val["@path"])
         if isinstance(val, dict) and isinstance(val.get("path"), str):
-            return join_path(ctx.scope, val["path"])
+            return join_path(ctx.path, val["path"])
         return None
 
-    def _input(self, cid: str, comp: dict, ctx: _Ctx, label: str, element: Block, kind: str,
+    def _input(self, cid: str, comp: dict, ctx: Ctx, label: str, element: Block, kind: str,
                path_key: str = "value", optional: bool = True, readonly_text: str = "") -> None:
         if not self.interactive:
             self.blocks.extend(_section(f"*{esc(plain(label))}*\n{esc(readonly_text) or '—'}"))
@@ -619,15 +489,19 @@ class _Renderer:
         inst = self._inst(cid, ctx)
         block_id = self._uid(_safe_id(BLOCK_PREFIX, inst))
         element["action_id"] = _safe_id(INPUT_ACTION, inst)
-        self.blocks.append({"type": "input", "block_id": block_id, "optional": optional,
-                            "label": _pt(label or cid, MAX_INPUT_LABEL), "element": element})
+        a11y = self._a11y(comp, ctx)
+        block: Block = {"type": "input", "block_id": block_id, "optional": optional,
+                        "label": _pt(label or a11y["label"] or cid, MAX_INPUT_LABEL), "element": element}
+        if a11y["description"]:
+            block["hint"] = _pt(a11y["description"], MAX_INPUT_LABEL)
+        self.blocks.append(block)
         path = self._value_path(comp, ctx, path_key)
         if path:
             self.inputs[block_id] = {"action_id": element["action_id"], "path": path, "kind": kind}
 
     def c_TextField(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or cid
-        value = resolve(comp.get("value", comp.get("text")), ctx)
+        value = self.ev.resolve(comp.get("value", comp.get("text")), ctx)
         variant = comp.get("variant") or comp.get("textFieldType") or "shortText"
         self.fallback.append(plain(label))
         if variant == "number":
@@ -650,7 +524,7 @@ class _Renderer:
 
     def c_CheckBox(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or cid
-        checked = bool(resolve(comp.get("value"), ctx))
+        checked = to_bool(self.ev.resolve(comp.get("value"), ctx))
         option = {"text": _pt(label), "value": "true"}
         el: Block = {"type": "checkboxes", "options": [option]}
         if checked:
@@ -674,7 +548,7 @@ class _Renderer:
         label = self._str(comp.get("label") or comp.get("description"), ctx) or "Choose"
         multi = comp.get("variant") == "multipleSelection" or (
             isinstance(comp.get("maxAllowedSelections"), int) and comp["maxAllowedSelections"] != 1)
-        selected = resolve(comp.get("value", comp.get("selections")), ctx)
+        selected = self.ev.resolve(comp.get("value", comp.get("selections")), ctx)
         selected = [to_text(s) for s in selected] if isinstance(selected, list) else (
             [to_text(selected)] if selected not in (None, "") else [])
         options, seen = [], set()
@@ -716,7 +590,7 @@ class _Renderer:
 
     def c_Slider(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or cid
-        value = resolve(comp.get("value"), ctx)
+        value = self.ev.resolve(comp.get("value"), ctx)
         el: Block = {"type": "number_input", "is_decimal_allowed": True}
         for key, slack in (("min", "min_value"), ("max", "max_value"), ("minValue", "min_value"), ("maxValue", "max_value")):
             if isinstance(comp.get(key), (int, float)):
@@ -729,7 +603,7 @@ class _Renderer:
 
     def c_DateTimeInput(self, cid, comp, ctx, depth, stack):
         label = self._str(comp.get("label"), ctx) or "Date/time"
-        value = to_text(resolve(comp.get("value"), ctx))
+        value = to_text(self.ev.resolve(comp.get("value"), ctx))
         date, time_ = comp.get("enableDate", True) is not False, comp.get("enableTime") is True
         el: Block
         if date and time_:
@@ -874,12 +748,14 @@ def resolve_action(surface: dict, component_id: str, scope: str = "") -> Optiona
             i.get("key"): i.get("value") for i in ctx_list if isinstance(i, dict) and i.get("key")}}
     if not isinstance(event, dict) or not event.get("name"):
         return None
-    ctx = _Ctx(surface.get("dataModel") or {}, scope or "")
+    ctx = Ctx(scope or "")
+    ev = Evaluator(surface.get("dataModel") or {}, catalog_id=str(surface.get("catalogId") or _catalog.BASIC_CATALOG_ID),
+                   user_activation=True)
     out = {"name": str(event["name"]), "surfaceId": str(surface.get("surfaceId") or ""),
            "sourceComponentId": component_id,
-           "context": resolve(event.get("context") or {}, ctx)}
+           "context": ev.resolve(event.get("context") or {}, ctx)}
     if event.get("userMessage") is not None:
-        out["userMessage"] = to_text(resolve(event.get("userMessage"), ctx))
+        out["userMessage"] = to_text(ev.resolve(event.get("userMessage"), ctx))
     return out
 
 
