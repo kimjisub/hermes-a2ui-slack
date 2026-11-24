@@ -1,0 +1,43 @@
+[
+  {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "deploy_approval_42",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "sendDataModel": false,
+      "dataModel": {
+        "deploy": {
+          "id": "rel_42",
+          "service": "checkout-api",
+          "version": "v2.14.0",
+          "environment": "production",
+          "requestedAt": "Nov 24, 10:12"
+        },
+        "answer": {"note": ""}
+      },
+      "components": [
+        {"id": "root", "component": "Card", "child": "body"},
+        {"id": "body", "component": "Column", "children": ["head", "title", "meta", "div1", "summary", "changes", "risk", "note", "buttons"]},
+        {"id": "head", "component": "Text", "text": "# 🚀 Deploy approval needed"},
+        {"id": "title", "component": "Text", "text": {"@call": "formatString", "args": {"value": "**${/deploy/service} ${/deploy/version} → ${/deploy/environment}**"}}},
+        {"id": "meta", "component": "Row", "children": ["meta_icon", "meta_text"]},
+        {"id": "meta_icon", "component": "Icon", "name": "event"},
+        {"id": "meta_text", "component": "Text", "variant": "caption",
+         "text": {"@call": "formatString", "args": {"value": "Requested ${/deploy/requestedAt} · release ${/deploy/id}"}}},
+        {"id": "div1", "component": "Divider"},
+        {"id": "summary", "component": "Text", "text": "**What ships**\nNew payment retry logic and a fix for duplicate order emails."},
+        {"id": "changes", "component": "Text", "text": "**Checks**\n- CI: all 412 tests passed\n- Staging: soaked for 24 hours, no new errors"},
+        {"id": "risk", "component": "Text", "text": "**Rollback**\nOne click: the previous image stays warm for 2 hours."},
+        {"id": "note", "component": "TextField", "label": "Note (optional)", "variant": "longText",
+         "placeholder": "Anything the deployer should know", "value": {"@path": "/answer/note"}},
+        {"id": "buttons", "component": "Row", "children": ["approve", "hold"]},
+        {"id": "approve_label", "component": "Text", "text": "Approve"},
+        {"id": "approve", "component": "Button", "child": "approve_label", "variant": "primary",
+         "action": {"event": {"name": "approve", "context": {"releaseId": "rel_42", "note": {"@path": "/answer/note"}}}}},
+        {"id": "hold_label", "component": "Text", "text": "Hold"},
+        {"id": "hold", "component": "Button", "child": "hold_label",
+         "action": {"event": {"name": "hold", "context": {"releaseId": "rel_42", "note": {"@path": "/answer/note"}}}}}
+      ]
+    }
+  }
+]

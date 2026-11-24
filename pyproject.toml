@@ -1,0 +1,18 @@
+[project]
+name = "hermes-a2ui-slack"
+version = "0.1.0"
+description = "Hermes Agent plugin: render A2UI v1.0 surfaces as interactive Slack Block Kit cards."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Jisub Kim" }]
+requires-python = ">=3.11"
+# No runtime dependencies: the plugin runs inside Hermes and only uses the standard library plus
+# the Slack client Hermes already ships.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.urls]
+Homepage = "https://github.com/kimjisub/hermes-a2ui-slack"
+Issues = "https://github.com/kimjisub/hermes-a2ui-slack/issues"

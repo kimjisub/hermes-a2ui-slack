@@ -1,0 +1,231 @@
+"""a2ui-slack — render A2UI v1.0 surfaces as Slack Block Kit cards in the current thread.
+
+The model calls ``a2ui_render(messages=[...])`` with A2UI agent->renderer envelopes
+(createSurface / updateComponents / updateDataModel / deleteSurface). The plugin renders the
+surface (``renderer.py``, pure), posts it into THIS session's Slack thread — never another chat —
+and keeps ``{surface -> channel, thread, message ts, components, dataModel}`` in
+``<HERMES_HOME>/cache/a2ui-slack/surfaces.json`` so later updates edit the same message.
+
+A click on a card button (action ids under ``a2ui:``) is acked, checked against the user whose
+turn created the card (see ``_compat.may_answer``: the requester, plus chat admins when Hermes
+exposes its approval policy), folded
+with the card's current input state into the data model, and handed back to the same session as
+the next user turn through ``ctx.inject_message(session_key=...)``:
+
+    [A2UI action] surface=<id> action=<name> context=<json>
+
+That host API is off by default; it needs ``plugins.entries.a2ui-slack.allow_gateway_injection:
+true`` in config.yaml. Without it a click shows the clicker an ephemeral error and the card stays
+answerable.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import sys
+import types
+from pathlib import Path
+from typing import Any, Optional
+
+from . import _compat, core
+from .renderer import ACTION_PREFIX
+
+logger = logging.getLogger(__name__)
+
+TOOL_NAME = "a2ui_render"
+TOOLSET = "a2ui"
+SLACK_TIMEOUT_S = 30
+
+# Wiring survives a plugin hot reload: the Slack factory is keyed by qualname and is not re-run
+# on re-wire, so module globals of a reloaded copy would never see the app again.
+_RT_NAME = "_hermes_a2ui_slack_runtime"
+_rt: Any = sys.modules.get(_RT_NAME)
+if _rt is None:
+    _rt = types.ModuleType(_RT_NAME)
+    _rt.app = _rt.adapter = _rt.loop = _rt.ctx = None
+    sys.modules[_RT_NAME] = _rt
+
+TOOL_DESCRIPTION = """Show an interactive card (A2UI v1.0, basic catalog) in the CURRENT Slack thread, and update it later.
+Pass `messages`: a list of A2UI envelopes, each {"version":"1.0", <one of>}:
+- createSurface {surfaceId, components[], dataModel{}, sendDataModel?}  (posts a new card; same surfaceId again replaces it in place)
+- updateComponents {surfaceId, components[]}  (merge by id, edits the same message)
+- updateDataModel {surfaceId, path:"/a/b" (default "/"), value}  (null deletes)
+- deleteSurface {surfaceId}  (card is struck through)
+Components are a FLAT list; each has "id" and "component"; one must have id "root"; children are ids.
+Values may be literals or bindings {"@path":"/x"} (relative paths inside list templates) or {"@call":"formatString","args":{"value":"Hi ${/name}"}}.
+Supported: Text{text (simple markdown; "# Title" -> header), variant body|caption}; Column/List{children[] or {componentId,path} template}; Row{children} (all Buttons -> one button row); Card{child}; Divider; Image{url, description}; Icon{name}; Button{child: Text id, variant primary|default|borderless, action:{event:{name, context{...}}} or {functionCall:{call:"openUrl",args:{url}}}}; TextField{label, value:{@path}, variant shortText|longText|number}; CheckBox{label, value:{@path}}; ChoicePicker{label, variant mutuallyExclusive|multipleSelection, options[{label,value}], value:{@path} (string list)}; Slider{label,min,max,value}; DateTimeInput{label,value,enableDate,enableTime}; Tabs; others show a placeholder.
+Slack limits: <=50 blocks, button labels <=75 chars. Inputs are only read when a button is pressed.
+When the user presses a button you receive a new user message: "[A2UI action] surface=<id> action=<name> context=<json>" (plus dataModel=<json> if sendDataModel) — bind input paths in the button's event.context (e.g. "note":{"@path":"/form/note"}) to get their values. After a press the card is frozen until you send updateComponents/updateDataModel (e.g. to show the outcome) or deleteSurface.
+Only works in Slack conversations; it cannot target another channel."""
+
+TOOL_SCHEMA = {
+    "name": TOOL_NAME,
+    "description": TOOL_DESCRIPTION,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "messages": {
+                "type": "array",
+                "description": "A2UI v1.0 agent->renderer envelopes, applied in order.",
+                "items": {"type": "object"},
+            },
+        },
+        "required": ["messages"],
+    },
+}
+
+
+def _state_path() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+    except Exception:
+        home = Path.home() / ".hermes"
+    return home / "cache" / "a2ui-slack" / "surfaces.json"
+
+
+STORE = core.SurfaceStore(_state_path())
+
+
+# --- Slack I/O ------------------------------------------------------------------------
+
+def _client(channel: str, team_id: str = "") -> Any:
+    return _compat.workspace_client(_rt.adapter, _rt.app, channel, team_id)
+
+
+def _slack_ops(team_id: str = "") -> core.SlackOps:
+    async def post(*, channel, thread_ts, text, blocks):
+        resp = await _client(channel, team_id).chat_postMessage(
+            channel=channel, thread_ts=thread_ts, text=text, blocks=blocks, unfurl_links=False, unfurl_media=False)
+        return {"ts": resp["ts"], "channel": resp.get("channel") or channel}
+
+    async def update(*, channel, ts, text, blocks):
+        await _client(channel, team_id).chat_update(channel=channel, ts=ts, text=text, blocks=blocks)
+        return {}
+
+    async def ephemeral(*, channel, user, text, thread_ts=None):
+        try:
+            await _client(channel, team_id).chat_postEphemeral(channel=channel, user=user, text=text, thread_ts=thread_ts)
+        except Exception:
+            logger.warning("a2ui-slack: ephemeral notice failed", exc_info=True)
+        return {}
+
+    return core.SlackOps(post=post, update=update, ephemeral=ephemeral)
+
+
+def _slack_error(exc: Exception) -> str:
+    resp = getattr(exc, "response", None)
+    try:
+        data = resp.data if hasattr(resp, "data") else dict(resp or {})
+        detail = data.get("error") or str(exc)
+        extra = (data.get("response_metadata") or {}).get("messages")
+        return f"{detail}: {'; '.join(extra)}" if extra else str(detail)
+    except Exception:
+        return str(exc)
+
+
+# --- session --------------------------------------------------------------------------
+
+def _session() -> core.Session:
+    from gateway.session_context import get_session_env as env
+    return core.Session(
+        platform=env("HERMES_SESSION_PLATFORM", ""), chat_id=env("HERMES_SESSION_CHAT_ID", ""),
+        thread_id=env("HERMES_SESSION_THREAD_ID", ""), session_key=env("HERMES_SESSION_KEY", ""),
+        actor_id=env("HERMES_SESSION_ACTOR_ID", ""), actor_name=env("HERMES_SESSION_ACTOR_NAME", ""),
+        chat_type=env("HERMES_SESSION_CHAT_TYPE", ""), team_id=env("HERMES_SESSION_SCOPE_ID", ""))
+
+
+def _err(message: str, **extra: Any) -> str:
+    return json.dumps({"ok": False, "error": message, **extra}, ensure_ascii=False)
+
+
+def handle_tool(args: dict, **_kw: Any) -> str:
+    try:
+        session = _session()
+    except Exception as exc:
+        return _err(f"no session context: {exc}")
+    if session.platform != "slack" or not session.chat_id or not session.session_key:
+        return _err("a2ui_render only works inside a Slack conversation (this session is "
+                    f"{session.platform or 'not a chat'}). Answer in text instead.")
+    loop, app = _rt.loop, _rt.app
+    if app is None or loop is None or loop.is_closed():
+        return _err("Slack is not connected in this process")
+    try:
+        if asyncio.get_running_loop() is loop:
+            return _err("a2ui_render was called on the gateway event loop; cannot block it")
+    except RuntimeError:
+        pass
+    try:
+        messages = core.parse_messages(args.get("messages"))
+        work, notes = core.plan_messages(STORE, session, messages)
+    except (ValueError, TypeError) as exc:
+        return _err(f"invalid A2UI payload: {exc}")
+    future = asyncio.run_coroutine_threadsafe(core.commit(STORE, session, work, _slack_ops(session.team_id)), loop)
+    try:
+        results = future.result(timeout=SLACK_TIMEOUT_S)
+    except Exception as exc:
+        future.cancel()
+        return _err(f"Slack rejected the card: {_slack_error(exc)}",
+                    hint="fix the components (Block Kit limits) and call again; nothing else changed")
+    return json.dumps({"ok": True, "surfaces": results, **({"notes": notes} if notes else {})}, ensure_ascii=False)
+
+
+# --- clicks ---------------------------------------------------------------------------
+
+def _authorize(authority: dict, user_id: str) -> Optional[str]:
+    if _compat.may_answer(authority, user_id, _rt.adapter):
+        return None
+    who = authority.get("requester_id")
+    return f"Only <@{who}> can answer this card." if who else "Only an admin can answer this card."
+
+
+def _inject(session_key: str, text: str) -> bool:
+    ctx = _rt.ctx
+    if ctx is None or not session_key:
+        return False
+    try:
+        return bool(ctx.inject_message(text, session_key=session_key))
+    except Exception:
+        logger.warning("a2ui-slack: inject_message failed", exc_info=True)
+        return False
+
+
+async def _handle_action(ack: Any, body: dict, action: dict) -> None:
+    await ack()
+    team_id = (body.get("team") or {}).get("id") or ""
+    # ctx.inject_message only schedules the turn (it returns once the gateway accepted it), so
+    # calling it from the loop thread inside handle_click does not block the loop on the turn.
+    outcome = await core.handle_click(body, action, store=STORE, slack=_slack_ops(team_id),
+                                      inject=_inject, authorize=_authorize)
+    logger.info("a2ui-slack: click %s -> %s", action.get("action_id"), outcome)
+
+
+async def _on_action(ack: Any, body: dict, action: dict) -> None:
+    """Trampoline: the live Slack app keeps this function object across plugin reloads, so
+    dispatch to the newest loaded copy of the module (edits apply without a restart)."""
+    mod = sys.modules.get(__name__)
+    handler = getattr(mod, "_handle_action", None) if mod is not None else None
+    if handler is None:
+        await ack()
+        return
+    await handler(ack, body, action)
+
+
+def _wire(app: Any, adapter: Any) -> None:
+    _rt.app, _rt.adapter = app, adapter
+    try:
+        _rt.loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _rt.loop = asyncio.get_event_loop()
+    logger.info("a2ui-slack: wired to Slack app")
+
+
+def register(ctx: Any) -> None:
+    _rt.ctx = ctx
+    ctx.register_tool(name=TOOL_NAME, toolset=TOOLSET, schema=TOOL_SCHEMA, handler=handle_tool,
+                      check_fn=lambda: _rt.app is not None, description="Render an A2UI card in this Slack thread",
+                      emoji="🧩")
+    ctx.register_slack_action_handler(re.compile("^" + re.escape(ACTION_PREFIX)), _on_action)
+    ctx.register_platform_handler("slack", _wire)

@@ -1,0 +1,104 @@
+{
+  "text": "🚀 Deploy approval needed · checkout-api v2.14.0 → production · Requested Nov 24, 10:12 · release rel_42 · What ships New payment retry logic and a fix for duplicate order emails. · Checks - CI: all 412 tests passed - Staging: soaked for 24 hours, no new errors · Rollback One click: the previous image stays warm for 2 hours. · Note (optional) · [Approve] · [Hold]",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🚀 Deploy approval needed",
+        "emoji": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*checkout-api v2.14.0 → production*"
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "📅"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "Requested Nov 24, 10:12 · release rel_42"
+        }
+      ]
+    },
+    {
+      "type": "divider"
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*What ships*\nNew payment retry logic and a fix for duplicate order emails."
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Checks*\n• CI: all 412 tests passed\n• Staging: soaked for 24 hours, no new errors"
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Rollback*\nOne click: the previous image stays warm for 2 hours."
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "a2ui:b:note",
+      "optional": true,
+      "label": {
+        "type": "plain_text",
+        "text": "Note (optional)",
+        "emoji": true
+      },
+      "element": {
+        "type": "plain_text_input",
+        "multiline": true,
+        "placeholder": {
+          "type": "plain_text",
+          "text": "Anything the deployer should know",
+          "emoji": true
+        },
+        "action_id": "a2ui:in:note"
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "action_id": "a2ui:btn:approve",
+          "text": {
+            "type": "plain_text",
+            "text": "Approve",
+            "emoji": true
+          },
+          "value": "{\"c\":\"approve\",\"p\":\"\"}",
+          "style": "primary"
+        },
+        {
+          "type": "button",
+          "action_id": "a2ui:btn:hold",
+          "text": {
+            "type": "plain_text",
+            "text": "Hold",
+            "emoji": true
+          },
+          "value": "{\"c\":\"hold\",\"p\":\"\"}"
+        }
+      ],
+      "block_id": "a2ui:b:act:approve"
+    }
+  ]
+}

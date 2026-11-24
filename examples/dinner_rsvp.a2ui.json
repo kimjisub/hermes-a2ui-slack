@@ -1,0 +1,35 @@
+[
+  {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "dinner_rsvp",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+      "sendDataModel": true,
+      "components": [
+        {"id": "root", "component": "Column", "children": ["title", "intro", "name", "headcount", "menu", "diet", "date", "vegan", "submit_row"]},
+        {"id": "title", "component": "Text", "text": "# Team dinner RSVP"},
+        {"id": "intro", "component": "Text", "variant": "caption", "text": "Friday 7 pm · downtown · up to $40 per person"},
+        {"id": "name", "component": "TextField", "label": "Name", "value": {"@path": "/form/name"}, "placeholder": "Alex Doe"},
+        {"id": "headcount", "component": "TextField", "label": "Guests", "variant": "number", "value": {"@path": "/form/guests"}},
+        {"id": "menu", "component": "ChoicePicker", "label": "Menu", "variant": "mutuallyExclusive",
+         "options": [{"label": "Italian", "value": "italian"}, {"label": "Japanese", "value": "japanese"}, {"label": "Mexican", "value": "mexican"}],
+         "value": {"@path": "/form/menu"}},
+        {"id": "diet", "component": "ChoicePicker", "label": "Allergies", "variant": "multipleSelection",
+         "options": [{"label": "Shellfish", "value": "shellfish"}, {"label": "Nuts", "value": "nuts"}, {"label": "Dairy", "value": "dairy"}],
+         "value": {"@path": "/form/diet"}},
+        {"id": "date", "component": "DateTimeInput", "label": "Preferred date", "enableDate": true, "value": {"@path": "/form/date"}},
+        {"id": "vegan", "component": "CheckBox", "label": "I need a vegetarian option", "value": {"@path": "/form/vegan"}},
+        {"id": "submit_row", "component": "Row", "children": ["submit", "decline"]},
+        {"id": "submit_label", "component": "Text", "text": "Submit"},
+        {"id": "submit", "component": "Button", "child": "submit_label", "variant": "primary",
+         "action": {"event": {"name": "submit_rsvp", "context": {
+           "name": {"@path": "/form/name"}, "guests": {"@path": "/form/guests"}, "menu": {"@path": "/form/menu"},
+           "diet": {"@path": "/form/diet"}, "date": {"@path": "/form/date"}, "vegan": {"@path": "/form/vegan"}}}}},
+        {"id": "decline_label", "component": "Text", "text": "Can't make it"},
+        {"id": "decline", "component": "Button", "child": "decline_label", "variant": "borderless",
+         "action": {"event": {"name": "decline_rsvp", "context": {"name": {"@path": "/form/name"}}}}}
+      ],
+      "dataModel": {"form": {"name": "", "guests": 0, "menu": ["italian"], "diet": [], "date": "2026-11-27", "vegan": false}}
+    }
+  }
+]

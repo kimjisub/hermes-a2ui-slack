@@ -1,0 +1,889 @@
+"""A2UI v1.0 surface -> Slack Block Kit. Pure: no I/O, no Slack client, never raises.
+
+``render_surface(surface)`` takes ``{"surfaceId", "components", "dataModel"}`` (components as the
+flat adjacency list of the A2UI wire format, or a ``{id: component}`` map) and returns a
+``Rendered`` with ``blocks``, the mandatory ``text`` fallback, and ``inputs`` — which Slack
+``state.values`` entry writes back to which data-model path — so the action handler can apply a
+click's input state to the data model before resolving the action context.
+
+Mapping (basic catalog, v1.0 names; v0.8 ``usageHint`` / ``MultipleChoice`` / ``literalString``
+accepted for robustness):
+
+=================  ==================================================================
+Text               body -> section (mrkdwn), caption -> context, ``# x``/h1-h2 -> header
+Column/List/Card   children flattened top-to-bottom (nested Card gets a divider)
+Row                all Buttons -> one actions block; all Text/Icon/Image -> context
+                   (≤10) ; otherwise flattened
+Divider            divider
+Image              image block (icon/avatar variant -> context image)
+Button             button in an actions block (consecutive buttons share one block);
+                   ``functionCall openUrl`` -> link button
+TextField          input + plain_text_input (longText multiline, number -> number_input)
+CheckBox           input + checkboxes (one option)
+ChoicePicker       radio_buttons / checkboxes (≤10 options) or static/multi_static_select
+Slider             input + number_input (min/max)
+DateTimeInput      input + datepicker / timepicker / datetimepicker
+Tabs/Modal         each tab / the modal content inline under a bold title
+Icon               emoji
+Video/AudioPlayer  section with a link
+anything else      context placeholder "⚠️ unsupported component"
+=================  ==================================================================
+
+Slack limits enforced: 50 blocks (interactive blocks kept first, overflow noted), 3000 chars
+per section text (split), 150 header, 75 button/option label, 2000 button value, 255 ids,
+10 context elements, 25 actions elements, 100 select options.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+MAX_BLOCKS = 50
+MAX_SECTION_TEXT = 3000
+MAX_HEADER_TEXT = 150
+MAX_PLAIN_LABEL = 75
+MAX_BUTTON_VALUE = 2000
+MAX_ID = 255
+MAX_CONTEXT_ELEMENTS = 10
+MAX_ACTION_ELEMENTS = 25
+MAX_SELECT_OPTIONS = 100
+MAX_INLINE_CHOICES = 10
+MAX_INPUT_LABEL = 2000
+MAX_FALLBACK_TEXT = 3000
+MAX_DEPTH = 24
+
+ACTION_PREFIX = "a2ui:"
+BUTTON_ACTION = ACTION_PREFIX + "btn:"
+INPUT_ACTION = ACTION_PREFIX + "in:"
+BLOCK_PREFIX = ACTION_PREFIX + "b:"
+
+_ICONS = {
+    "check": "✅", "check_circle": "✅", "close": "❌", "cancel": "❌", "error": "⛔", "warning": "⚠️",
+    "info": "ℹ️", "help": "❓", "mail": "✉️", "email": "✉️", "phone": "📞", "call": "📞",
+    "calendar_today": "📅", "calendar": "📅", "event": "📅", "schedule": "⏰", "alarm": "⏰",
+    "person": "👤", "account_circle": "👤", "group": "👥", "home": "🏠", "search": "🔍",
+    "settings": "⚙️", "star": "⭐", "favorite": "❤️", "delete": "🗑️", "edit": "✏️", "add": "➕",
+    "remove": "➖", "send": "📨", "share": "🔗", "link": "🔗", "lock": "🔒", "lockOpen": "🔓",
+    "location_on": "📍", "locationOn": "📍", "place": "📍", "attach_file": "📎", "attachFile": "📎",
+    "payment": "💳", "shopping_cart": "🛒", "shoppingCart": "🛒", "notifications": "🔔",
+    "camera": "📷", "photo": "🖼️", "upload": "⬆️", "download": "⬇️", "refresh": "🔄",
+    "pause": "⏸️", "play": "▶️", "stop": "⏹️", "money": "💰", "attach_money": "💰",
+}
+_TEXT_HEADING = {"h1", "h2"}
+_TEXT_SUBHEADING = {"h3", "h4", "h5", "h6"}
+_UNSET = object()
+
+Block = dict[str, Any]
+
+
+@dataclass
+class Rendered:
+    blocks: list[Block]
+    text: str
+    # block_id -> {"action_id", "path" (absolute JSON pointer), "kind"}
+    inputs: dict[str, dict[str, str]] = field(default_factory=dict)
+    # action_id -> {"component": id, "scope": base path for relative bindings}
+    buttons: dict[str, dict[str, str]] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+
+# --- JSON pointer / data model ------------------------------------------------------
+
+def _unescape(token: str) -> str:
+    return token.replace("~1", "/").replace("~0", "~")
+
+
+def pointer_tokens(path: str) -> list[str]:
+    path = (path or "").strip()
+    if path in ("", "/"):
+        return []
+    return [_unescape(t) for t in path.lstrip("/").split("/")]
+
+
+def join_path(scope: str, path: str) -> str:
+    """Absolute pointer for *path*: absolute paths stand alone; relative ones hang off *scope*."""
+    path = str(path or "")
+    if path.startswith("/"):
+        return path
+    base = (scope or "").rstrip("/")
+    return f"{base}/{path}" if path else (base or "/")
+
+
+def get_path(model: Any, path: str, default: Any = None) -> Any:
+    node = model
+    for token in pointer_tokens(path):
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
+            node = node[int(token)]
+        else:
+            return default
+    return node
+
+
+def set_path(model: dict, path: str, value: Any) -> dict:
+    """Write *value* at *path* in place (``None`` deletes; ``/`` replaces the root). Returns the root."""
+    tokens = pointer_tokens(path)
+    if not tokens:
+        return value if isinstance(value, dict) else ({} if value is None else {"value": value})
+    node: Any = model
+    for i, token in enumerate(tokens[:-1]):
+        nxt = node.get(token) if isinstance(node, dict) else (
+            node[int(token)] if isinstance(node, list) and token.isdigit() and int(token) < len(node) else None)
+        if not isinstance(nxt, (dict, list)):
+            nxt = {}
+            if isinstance(node, dict):
+                node[token] = nxt
+            elif isinstance(node, list) and token.isdigit():
+                while len(node) <= int(token):
+                    node.append(None)
+                node[int(token)] = nxt
+            else:
+                return model
+        node = nxt
+    last = tokens[-1]
+    if isinstance(node, dict):
+        if value is None:
+            node.pop(last, None)
+        else:
+            node[last] = value
+    elif isinstance(node, list) and (last.isdigit() or last == "-"):
+        if last == "-":
+            if value is not None:
+                node.append(value)
+        else:
+            idx = int(last)
+            if value is None:
+                if idx < len(node):
+                    node.pop(idx)
+            else:
+                while len(node) <= idx:
+                    node.append(None)
+                node[idx] = value
+    return model
+
+
+# --- dynamic values -----------------------------------------------------------------
+
+_FMT_RE = re.compile(r"\$\{([^}]*)\}")
+
+
+class _Ctx:
+    def __init__(self, model: dict, scope: str = ""):
+        self.model = model if isinstance(model, dict) else {}
+        self.scope = scope
+        self.index: Optional[int] = None
+
+    def child(self, scope: str, index: int) -> "_Ctx":
+        ctx = _Ctx(self.model, scope)
+        ctx.index = index
+        return ctx
+
+
+def resolve(value: Any, ctx: _Ctx) -> Any:
+    """Resolve an A2UI DynamicValue: literal, ``{"@path"}``, ``{"@call"}``, or v0.8 literal/path forms."""
+    if isinstance(value, dict):
+        if "@path" in value:
+            return get_path(ctx.model, join_path(ctx.scope, value.get("@path")))
+        if "@call" in value:
+            return _call(str(value.get("@call") or ""), value.get("args") or {}, ctx)
+        if "path" in value and len(value) <= 2 and isinstance(value.get("path"), str) and not (
+                set(value) - {"path", "literalString"}):
+            got = get_path(ctx.model, join_path(ctx.scope, value["path"]), _UNSET)
+            return value.get("literalString") if got is _UNSET else got
+        for key in ("literalString", "literalNumber", "literalBoolean", "literalArray"):
+            if key in value:
+                return value[key]
+        return {k: resolve(v, ctx) for k, v in value.items()}
+    if isinstance(value, list):
+        return [resolve(v, ctx) for v in value]
+    return value
+
+
+def _interpolate(template: str, ctx: _Ctx) -> str:
+    def repl(match: re.Match) -> str:
+        expr = match.group(1).strip()
+        if expr.startswith("@index"):
+            off = re.search(r"offset\s*:\s*(-?\d+)", expr)
+            return str((ctx.index or 0) + (int(off.group(1)) if off else 0)) if ctx.index is not None else ""
+        if re.fullmatch(r"[A-Za-z_~/0-9.\-]+", expr):
+            return to_text(get_path(ctx.model, join_path(ctx.scope, expr), ""))
+        return match.group(0)
+    return _FMT_RE.sub(repl, template)
+
+
+def _call(name: str, args: dict, ctx: _Ctx) -> Any:
+    args = args if isinstance(args, dict) else {}
+    val = resolve(args.get("value"), ctx)
+    if name == "formatString":
+        return _interpolate(str(val if val is not None else ""), ctx)
+    if name == "@index":
+        off = resolve(args.get("offset"), ctx)
+        return (ctx.index or 0) + (int(off) if isinstance(off, (int, float)) else 0)
+    if name in ("formatNumber", "formatCurrency"):
+        if isinstance(val, (int, float)):
+            decimals = resolve(args.get("decimals"), ctx)
+            text = f"{val:,.{int(decimals)}f}" if isinstance(decimals, (int, float)) else f"{val:,}"
+            cur = resolve(args.get("currency"), ctx)
+            return f"{text} {cur}" if name == "formatCurrency" and cur else text
+        return to_text(val)
+    if name == "pluralize":
+        count = resolve(args.get("count", args.get("value")), ctx)
+        forms = {k: resolve(v, ctx) for k, v in args.items() if k not in ("count", "value")}
+        key = "one" if count == 1 else ("zero" if count == 0 and "zero" in forms else "other")
+        return to_text(forms.get(key, forms.get("other", count)))
+    if name == "not":
+        return not bool(val)
+    if name in ("and", "or"):
+        vals = [bool(resolve(v, ctx)) for v in (args.get("values") or [])]
+        return all(vals) if name == "and" else any(vals)
+    if name == "required":
+        return val not in (None, "", [], {})
+    # formatDate and every validation/unknown function: best effort, show the input as-is.
+    return val
+
+
+def to_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, str)):
+        return str(value)
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+# --- text helpers -------------------------------------------------------------------
+
+def esc(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def clip(text: str, limit: int) -> str:
+    text = text or ""
+    return text if len(text) <= limit else text[: max(limit - 1, 0)].rstrip() + "…"
+
+
+_MD_LINK = re.compile(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_MD_BOLD = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
+_MD_STRIKE = re.compile(r"~~(.+?)~~")
+_MD_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_MD_BULLET = re.compile(r"^(\s*)[-*+]\s+")
+
+
+def md_to_mrkdwn(text: str) -> str:
+    """Simple markdown (what A2UI Text allows) -> Slack mrkdwn, escaping &<> first."""
+    out = []
+    for line in esc(text or "").split("\n"):
+        m = _MD_HEADING.match(line)
+        if m:
+            line = f"*{m.group(2)}*"
+        line = _MD_BULLET.sub(lambda mm: mm.group(1) + "• ", line)
+        out.append(line)
+    text = "\n".join(out)
+    text = _MD_LINK.sub(lambda m: f"<{m.group(2)}|{m.group(1)}>", text)
+    text = _MD_BOLD.sub(lambda m: "\x00" + (m.group(1) or m.group(2)) + "\x00", text)
+    text = re.sub(r"(?<![\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\w*])", r"_\1_", text)  # *it* -> _it_
+    text = text.replace("\x00", "*")
+    return _MD_STRIKE.sub(r"~\1~", text)
+
+
+def plain(text: str) -> str:
+    """Markdown stripped to plain text (labels, header, fallback)."""
+    text = _MD_LINK.sub(r"\1", text or "")
+    text = _MD_BOLD.sub(lambda m: m.group(1) or m.group(2), text)
+    text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.M)
+    return text.replace("`", "").strip()
+
+
+def _pt(text: str, limit: int = MAX_PLAIN_LABEL) -> dict:
+    return {"type": "plain_text", "text": clip(plain(text) or " ", limit), "emoji": True}
+
+
+def _section(mrkdwn: str) -> list[Block]:
+    """One or more section blocks (split on lines so none exceeds 3000 chars)."""
+    mrkdwn = mrkdwn.strip() or " "
+    chunks, cur = [], ""
+    for line in mrkdwn.split("\n"):
+        while len(line) > MAX_SECTION_TEXT:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:MAX_SECTION_TEXT])
+            line = line[MAX_SECTION_TEXT:]
+        if len(cur) + len(line) + 1 > MAX_SECTION_TEXT:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    return [{"type": "section", "text": {"type": "mrkdwn", "text": c}} for c in chunks]
+
+
+def _short_id(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def _safe_id(prefix: str, raw: str) -> str:
+    candidate = prefix + raw
+    return candidate if len(candidate) <= MAX_ID else prefix + _short_id(raw)
+
+
+# --- renderer -----------------------------------------------------------------------
+
+class _Renderer:
+    def __init__(self, surface: dict, interactive: bool):
+        self.surface_id = str(surface.get("surfaceId") or "surface")
+        comps = surface.get("components") or []
+        if isinstance(comps, dict):
+            comps = [dict(v, id=k) if isinstance(v, dict) else v for k, v in comps.items()]
+        self.components: dict[str, dict] = {}
+        for comp in comps if isinstance(comps, list) else []:
+            if isinstance(comp, dict) and comp.get("id") is not None:
+                self.components[str(comp["id"])] = comp
+        self.model = surface.get("dataModel") if isinstance(surface.get("dataModel"), dict) else {}
+        self.interactive = interactive
+        self.blocks: list[Block] = []
+        self.inputs: dict[str, dict[str, str]] = {}
+        self.buttons: dict[str, dict[str, str]] = {}
+        self.warnings: list[str] = []
+        self.fallback: list[str] = []
+        self._ids: set[str] = set()
+
+    # ids ---------------------------------------------------------------------------
+    def _uid(self, base: str) -> str:
+        uid, n = base, 1
+        while uid in self._ids:
+            n += 1
+            suffix = f"~{n}"
+            uid = base[: MAX_ID - len(suffix)] + suffix
+        self._ids.add(uid)
+        return uid
+
+    def _inst(self, comp_id: str, ctx: _Ctx) -> str:
+        return comp_id if ctx.index is None else f"{comp_id}@{ctx.scope}"
+
+    # entry -------------------------------------------------------------------------
+    def run(self) -> Rendered:
+        root = "root" if "root" in self.components else next(iter(self.components), None)
+        if root is None:
+            self.blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": "_(empty)_"}]}]
+            self.fallback.append("(empty)")
+        else:
+            if root != "root":
+                self.warnings.append("no 'root' component; rendered the first component instead")
+            self.node(root, _Ctx(self.model), 0, set())
+        self._merge_actions()
+        self._enforce_limits()
+        if not self.blocks:
+            self.blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": "_(empty)_"}]}]
+        joined = " · ".join(" ".join(x.split()) for x in self.fallback if x and x.strip())
+        text = clip(joined or "A2UI card", MAX_FALLBACK_TEXT)
+        return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings)
+
+    def children_of(self, comp: dict, ctx: _Ctx) -> list[tuple[str, _Ctx]]:
+        kids = comp.get("children")
+        if isinstance(kids, dict) and "explicitList" in kids:  # v0.8
+            kids = kids["explicitList"]
+        if isinstance(kids, dict) and "template" in kids:  # v0.8 template
+            tpl = kids["template"] or {}
+            kids = {"componentId": tpl.get("componentId"), "path": tpl.get("dataBinding")}
+        if isinstance(kids, list):
+            return [(str(k), ctx) for k in kids if isinstance(k, (str, int))]
+        if isinstance(kids, dict) and kids.get("componentId"):
+            base = join_path(ctx.scope, str(kids.get("path") or ""))
+            items = get_path(self.model, base)
+            out = []
+            if isinstance(items, list):
+                for i in range(len(items)):
+                    out.append((str(kids["componentId"]), ctx.child(f"{base.rstrip('/')}/{i}", i)))
+            elif isinstance(items, dict):
+                for i, key in enumerate(items):
+                    out.append((str(kids["componentId"]), ctx.child(f"{base.rstrip('/')}/{key}", i)))
+            return out
+        child = comp.get("child")
+        return [(str(child), ctx)] if child is not None else []
+
+    def node(self, comp_id: str, ctx: _Ctx, depth: int, stack: set) -> None:
+        comp = self.components.get(comp_id)
+        key = (comp_id, ctx.scope)
+        if comp is None:
+            self.warnings.append(f"missing component {comp_id!r}")
+            self._context(f"⚠️ missing component `{esc(comp_id)}`")
+            return
+        if depth > MAX_DEPTH or key in stack:
+            self.warnings.append(f"cycle or depth limit at {comp_id!r}")
+            return
+        stack = stack | {key}
+        kind = str(comp.get("component") or "")
+        if isinstance(comp.get("component"), dict):  # v0.8 {"Text": {...}}
+            kind, props = next(iter(comp["component"].items()), ("", {}))
+            comp = {**(props if isinstance(props, dict) else {}), "id": comp_id}
+        handler = getattr(self, f"c_{kind}", None)
+        if handler is None:
+            self.warnings.append(f"unsupported component {kind!r} ({comp_id})")
+            self._context(f"⚠️ unsupported component: `{esc(kind or '?')}` ({esc(comp_id)})")
+            return
+        try:
+            handler(comp_id, comp, ctx, depth, stack)
+        except Exception as exc:  # degrade, never raise
+            self.warnings.append(f"{kind} {comp_id}: {type(exc).__name__}: {exc}")
+            self._context(f"⚠️ `{esc(comp_id)}` failed to render")
+
+    def _context(self, mrkdwn: str) -> None:
+        self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(mrkdwn, MAX_SECTION_TEXT)}]})
+
+    def _str(self, value: Any, ctx: _Ctx) -> str:
+        return to_text(resolve(value, ctx))
+
+    # layout ------------------------------------------------------------------------
+    def _flatten(self, comp: dict, ctx: _Ctx, depth: int, stack: set) -> None:
+        for kid, kctx in self.children_of(comp, ctx):
+            self.node(kid, kctx, depth + 1, stack)
+
+    def c_Column(self, cid, comp, ctx, depth, stack):
+        self._flatten(comp, ctx, depth, stack)
+
+    def c_Card(self, cid, comp, ctx, depth, stack):
+        if depth > 0 and self.blocks and self.blocks[-1].get("type") != "divider":
+            self.blocks.append({"type": "divider"})
+        self._flatten(comp, ctx, depth, stack)
+
+    def c_List(self, cid, comp, ctx, depth, stack):
+        if comp.get("direction") == "horizontal":
+            return self.c_Row(cid, comp, ctx, depth, stack)
+        self._flatten(comp, ctx, depth, stack)
+
+    def c_Row(self, cid, comp, ctx, depth, stack):
+        kids = self.children_of(comp, ctx)
+        kinds = [str((self.components.get(k) or {}).get("component") or "") for k, _ in kids]
+        if kids and all(k == "Button" for k in kinds):
+            for kid, kctx in kids:
+                self.node(kid, kctx, depth + 1, stack)
+            return
+        if kids and len(kids) <= MAX_CONTEXT_ELEMENTS and all(k in ("Text", "Icon", "Image") for k in kinds) \
+                and any(k != "Text" for k in kinds):
+            elements, texts = [], []
+            for kid, kctx in kids:
+                c = self.components[kid]
+                if c["component"] == "Image":
+                    url = self._str(c.get("url"), kctx)
+                    if url.startswith(("http://", "https://")):
+                        elements.append({"type": "image", "image_url": url,
+                                         "alt_text": clip(self._str(c.get("description"), kctx) or "image", 2000)})
+                elif c["component"] == "Icon":
+                    elements.append({"type": "mrkdwn", "text": self._icon(c, kctx)})
+                else:
+                    t = self._str(c.get("text"), kctx)
+                    texts.append(plain(t))
+                    elements.append({"type": "mrkdwn", "text": clip(md_to_mrkdwn(t), MAX_SECTION_TEXT)})
+            # Icon + one body Text reads better as a section than as small context text.
+            captions = [k for k, _ in kids if self.components[k].get("variant") == "caption"]
+            if len(texts) == 1 and not captions and all(e["type"] == "mrkdwn" for e in elements):
+                self.blocks.extend(_section(" ".join(e["text"] for e in elements)))
+            else:
+                self.blocks.append({"type": "context", "elements": elements or [{"type": "mrkdwn", "text": " "}]})
+            self.fallback.extend(texts)
+            return
+        if kids and 2 <= len(kids) <= 10 and all(k == "Text" for k in kinds):
+            fields = []
+            for kid, kctx in kids:
+                t = self._str(self.components[kid].get("text"), kctx)
+                self.fallback.append(plain(t))
+                fields.append({"type": "mrkdwn", "text": clip(md_to_mrkdwn(t) or " ", 2000)})
+            self.blocks.append({"type": "section", "fields": fields})
+            return
+        for kid, kctx in kids:
+            self.node(kid, kctx, depth + 1, stack)
+
+    def c_Tabs(self, cid, comp, ctx, depth, stack):
+        for tab in comp.get("tabs") or []:
+            if not isinstance(tab, dict):
+                continue
+            title = self._str(tab.get("title"), ctx)
+            self.blocks.extend(_section(f"*{esc(plain(title))}*"))
+            if tab.get("child") is not None:
+                self.node(str(tab["child"]), ctx, depth + 1, stack)
+
+    def c_Modal(self, cid, comp, ctx, depth, stack):
+        if comp.get("content") is not None:
+            self.blocks.append({"type": "divider"})
+            self.node(str(comp["content"]), ctx, depth + 1, stack)
+
+    def c_Divider(self, cid, comp, ctx, depth, stack):
+        if comp.get("axis") != "vertical":
+            self.blocks.append({"type": "divider"})
+
+    # content -----------------------------------------------------------------------
+    def c_Text(self, cid, comp, ctx, depth, stack):
+        raw = self._str(comp.get("text"), ctx)
+        hint = str(comp.get("variant") or comp.get("usageHint") or "body")
+        heading = _MD_HEADING.match(raw) if "\n" not in raw.strip() else None
+        self.fallback.append(plain(raw))
+        if hint in _TEXT_HEADING or (heading and len(heading.group(1)) <= 2):
+            self.blocks.append({"type": "header", "text": _pt(raw, MAX_HEADER_TEXT)})
+        elif hint in _TEXT_SUBHEADING or heading:
+            self.blocks.extend(_section(f"*{esc(plain(raw))}*"))
+        elif hint == "caption":
+            self.blocks.append({"type": "context", "elements": [
+                {"type": "mrkdwn", "text": clip(md_to_mrkdwn(raw) or " ", MAX_SECTION_TEXT)}]})
+        else:
+            self.blocks.extend(_section(md_to_mrkdwn(raw)))
+
+    def _icon(self, comp: dict, ctx: _Ctx) -> str:
+        name = self._str(comp.get("name"), ctx)
+        return _ICONS.get(name) or (f":{name}:" if re.fullmatch(r"[a-z0-9_+\-]+", name or "") else "•")
+
+    def c_Icon(self, cid, comp, ctx, depth, stack):
+        self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": self._icon(comp, ctx)}]})
+
+    def c_Image(self, cid, comp, ctx, depth, stack):
+        url = self._str(comp.get("url"), ctx)
+        alt = clip(self._str(comp.get("description"), ctx) or "image", 2000)
+        if not url.startswith(("http://", "https://")):
+            self._context(f"🖼️ {esc(alt)}")
+            return
+        if comp.get("variant") in ("icon", "avatar"):
+            self.blocks.append({"type": "context", "elements": [{"type": "image", "image_url": url, "alt_text": alt}]})
+        else:
+            self.blocks.append({"type": "image", "image_url": clip(url, 3000), "alt_text": alt})
+
+    def c_Video(self, cid, comp, ctx, depth, stack):
+        url = self._str(comp.get("url"), ctx)
+        self.blocks.extend(_section(f"🎬 <{url}|Open video>" if url.startswith("http") else "🎬 Video"))
+
+    def c_AudioPlayer(self, cid, comp, ctx, depth, stack):
+        url = self._str(comp.get("url"), ctx)
+        label = esc(self._str(comp.get("description"), ctx) or "Open audio")
+        self.blocks.extend(_section(f"🔊 <{url}|{label}>" if url.startswith("http") else f"🔊 {label}"))
+
+    # interactive -------------------------------------------------------------------
+    def _label_of(self, comp: dict, ctx: _Ctx) -> str:
+        if comp.get("label") is not None:
+            return self._str(comp.get("label"), ctx)
+        child = self.components.get(str(comp.get("child")))
+        if child:
+            kind = child.get("component")
+            if kind == "Text":
+                return self._str(child.get("text"), ctx)
+            if kind == "Icon":
+                return self._icon(child, ctx)
+            if kind in ("Row", "Column"):
+                return " ".join(self._label_of({"child": k}, kctx) for k, kctx in self.children_of(child, ctx))
+        return str(comp.get("id") or "button")
+
+    def c_Button(self, cid, comp, ctx, depth, stack):
+        label = plain(self._label_of(comp, ctx)) or cid
+        self.fallback.append(f"[{label}]")
+        if not self.interactive:
+            return
+        action = comp.get("action") or {}
+        inst = self._inst(cid, ctx)
+        action_id = self._uid(_safe_id(BUTTON_ACTION, inst))
+        button: Block = {"type": "button", "action_id": action_id, "text": _pt(label)}
+        call = action.get("functionCall") if isinstance(action, dict) else None
+        if isinstance(call, dict) and call.get("call") == "openUrl":
+            url = self._str((call.get("args") or {}).get("url"), ctx)
+            if url.startswith(("http://", "https://")):
+                button["url"] = clip(url, 3000)
+        value = json.dumps({"c": cid, "p": ctx.scope}, ensure_ascii=False, separators=(",", ":"))
+        button["value"] = value if len(value) <= MAX_BUTTON_VALUE else json.dumps({"c": cid})[:MAX_BUTTON_VALUE]
+        style = comp.get("variant") or comp.get("style")
+        if style == "primary" or comp.get("primary") is True:
+            button["style"] = "primary"
+        elif style == "danger":
+            button["style"] = "danger"
+        self.buttons[action_id] = {"component": cid, "scope": ctx.scope}
+        self.blocks.append({"type": "actions", "elements": [button], "_merge": True})
+
+    def _value_path(self, comp: dict, ctx: _Ctx, key: str = "value") -> Optional[str]:
+        val = comp.get(key)
+        if isinstance(val, dict) and isinstance(val.get("@path"), str):
+            return join_path(ctx.scope, val["@path"])
+        if isinstance(val, dict) and isinstance(val.get("path"), str):
+            return join_path(ctx.scope, val["path"])
+        return None
+
+    def _input(self, cid: str, comp: dict, ctx: _Ctx, label: str, element: Block, kind: str,
+               path_key: str = "value", optional: bool = True, readonly_text: str = "") -> None:
+        if not self.interactive:
+            self.blocks.extend(_section(f"*{esc(plain(label))}*\n{esc(readonly_text) or '—'}"))
+            return
+        inst = self._inst(cid, ctx)
+        block_id = self._uid(_safe_id(BLOCK_PREFIX, inst))
+        element["action_id"] = _safe_id(INPUT_ACTION, inst)
+        self.blocks.append({"type": "input", "block_id": block_id, "optional": optional,
+                            "label": _pt(label or cid, MAX_INPUT_LABEL), "element": element})
+        path = self._value_path(comp, ctx, path_key)
+        if path:
+            self.inputs[block_id] = {"action_id": element["action_id"], "path": path, "kind": kind}
+
+    def c_TextField(self, cid, comp, ctx, depth, stack):
+        label = self._str(comp.get("label"), ctx) or cid
+        value = resolve(comp.get("value", comp.get("text")), ctx)
+        variant = comp.get("variant") or comp.get("textFieldType") or "shortText"
+        self.fallback.append(plain(label))
+        if variant == "number":
+            el: Block = {"type": "number_input", "is_decimal_allowed": True}
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                el["initial_value"] = str(value)
+            kind = "number"
+        else:
+            el = {"type": "plain_text_input", "multiline": variant == "longText"}
+            if value not in (None, ""):
+                el["initial_value"] = clip(to_text(value), 3000)
+            kind = "text"
+        ph = self._str(comp.get("placeholder"), ctx)
+        if ph:
+            el["placeholder"] = _pt(ph, 150)
+        if variant == "obscured":
+            label = f"{label} (not masked in Slack)"
+        self._input(cid, comp, ctx, label, el, kind, path_key="value" if "value" in comp else "text",
+                    readonly_text=to_text(value) if variant != "obscured" else "••••")
+
+    def c_CheckBox(self, cid, comp, ctx, depth, stack):
+        label = self._str(comp.get("label"), ctx) or cid
+        checked = bool(resolve(comp.get("value"), ctx))
+        option = {"text": _pt(label), "value": "true"}
+        el: Block = {"type": "checkboxes", "options": [option]}
+        if checked:
+            el["initial_options"] = [option]
+        self.fallback.append(("☑ " if checked else "☐ ") + plain(label))
+        if not self.interactive:
+            self.blocks.extend(_section(("☑️ " if checked else "⬜ ") + esc(plain(label))))
+            return
+        # An actions block, not an input block: an input would print the label twice (block label +
+        # option). Toggling then sends a block_action, which the plugin acks and ignores; the value
+        # still arrives in state.values with the next button press.
+        inst = self._inst(cid, ctx)
+        block_id = self._uid(_safe_id(BLOCK_PREFIX, inst))
+        el["action_id"] = _safe_id(INPUT_ACTION, inst)
+        self.blocks.append({"type": "actions", "block_id": block_id, "elements": [el]})
+        path = self._value_path(comp, ctx)
+        if path:
+            self.inputs[block_id] = {"action_id": el["action_id"], "path": path, "kind": "bool"}
+
+    def c_ChoicePicker(self, cid, comp, ctx, depth, stack):
+        label = self._str(comp.get("label") or comp.get("description"), ctx) or "Choose"
+        multi = comp.get("variant") == "multipleSelection" or (
+            isinstance(comp.get("maxAllowedSelections"), int) and comp["maxAllowedSelections"] != 1)
+        selected = resolve(comp.get("value", comp.get("selections")), ctx)
+        selected = [to_text(s) for s in selected] if isinstance(selected, list) else (
+            [to_text(selected)] if selected not in (None, "") else [])
+        options, seen = [], set()
+        for opt in (comp.get("options") or [])[:MAX_SELECT_OPTIONS]:
+            if not isinstance(opt, dict):
+                continue
+            value = clip(to_text(opt.get("value")), 150)
+            if value in seen:
+                continue
+            seen.add(value)
+            options.append({"text": _pt(self._str(opt.get("label"), ctx) or value), "value": value or " "})
+        if not options:
+            self._context(f"⚠️ `{esc(cid)}`: no options")
+            return
+        initial = [o for o in options if o["value"] in selected]
+        self.fallback.append(plain(label))
+        if not self.interactive:
+            chosen = ", ".join(o["text"]["text"] for o in initial) or "—"
+            self.blocks.extend(_section(f"*{esc(plain(label))}*\n{esc(chosen)}"))
+            return
+        inline = len(options) <= MAX_INLINE_CHOICES and comp.get("displayStyle") != "chips" and not comp.get("filterable")
+        if multi:
+            el: Block = {"type": "checkboxes" if inline else "multi_static_select", "options": options}
+            if not inline:
+                el["placeholder"] = _pt("Select…")
+            if initial:
+                el["initial_options"] = initial
+            kind = "multi"
+        else:
+            el = {"type": "radio_buttons" if inline else "static_select", "options": options}
+            if not inline:
+                el["placeholder"] = _pt("Select…")
+            if initial:
+                el["initial_option"] = initial[0]
+            kind = "single"
+        self._input(cid, comp, ctx, label, el, kind, path_key="value" if "value" in comp else "selections")
+
+    c_MultipleChoice = c_ChoicePicker  # v0.8 name
+
+    def c_Slider(self, cid, comp, ctx, depth, stack):
+        label = self._str(comp.get("label"), ctx) or cid
+        value = resolve(comp.get("value"), ctx)
+        el: Block = {"type": "number_input", "is_decimal_allowed": True}
+        for key, slack in (("min", "min_value"), ("max", "max_value"), ("minValue", "min_value"), ("maxValue", "max_value")):
+            if isinstance(comp.get(key), (int, float)):
+                el[slack] = str(comp[key])
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            el["initial_value"] = str(value)
+        rng = f" ({el.get('min_value', '')}–{el.get('max_value', '')})" if "max_value" in el else ""
+        self.fallback.append(plain(label))
+        self._input(cid, comp, ctx, label + rng, el, "number", readonly_text=to_text(value))
+
+    def c_DateTimeInput(self, cid, comp, ctx, depth, stack):
+        label = self._str(comp.get("label"), ctx) or "Date/time"
+        value = to_text(resolve(comp.get("value"), ctx))
+        date, time_ = comp.get("enableDate", True) is not False, comp.get("enableTime") is True
+        el: Block
+        if date and time_:
+            el, kind = {"type": "datetimepicker"}, "datetime"
+        elif time_:
+            el, kind = {"type": "timepicker"}, "time"
+            if re.fullmatch(r"\d{2}:\d{2}", value[:5] if value else ""):
+                el["initial_time"] = value[:5]
+        else:
+            el, kind = {"type": "datepicker"}, "date"
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value[:10] if value else ""):
+                el["initial_date"] = value[:10]
+        self.fallback.append(plain(label))
+        self._input(cid, comp, ctx, label, el, kind, readonly_text=value)
+
+    # post-processing ---------------------------------------------------------------
+    def _merge_actions(self) -> None:
+        merged: list[Block] = []
+        for block in self.blocks:
+            if block.pop("_merge", False) and merged and merged[-1].get("_merged") \
+                    and len(merged[-1]["elements"]) < MAX_ACTION_ELEMENTS:
+                merged[-1]["elements"].extend(block["elements"])
+                continue
+            if block.get("type") == "actions" and "block_id" not in block:
+                block["_merged"] = True
+            merged.append(block)
+        for block in merged:
+            if block.pop("_merged", False):
+                first = block["elements"][0]["action_id"]
+                block["block_id"] = self._uid(_safe_id(BLOCK_PREFIX + "act:", first[len(BUTTON_ACTION):]))
+        # Two adjacent dividers (nested cards) collapse to one; a leading divider is noise.
+        out: list[Block] = []
+        for block in merged:
+            if block.get("type") == "divider" and (not out or out[-1].get("type") == "divider"):
+                continue
+            out.append(block)
+        while out and out[-1].get("type") == "divider":
+            out.pop()
+        self.blocks = out
+
+    def _enforce_limits(self) -> None:
+        if len(self.blocks) <= MAX_BLOCKS:
+            return
+        interactive = {"actions", "input"}
+        excess = len(self.blocks) - (MAX_BLOCKS - 1)
+        keep = list(self.blocks)
+        # Drop non-interactive blocks from the end first: buttons and inputs carry the reply path.
+        for i in range(len(keep) - 1, -1, -1):
+            if excess <= 0:
+                break
+            if keep[i].get("type") not in interactive:
+                keep.pop(i)
+                excess -= 1
+        if excess > 0:  # still too many: hard cut
+            keep = keep[: MAX_BLOCKS - 1]
+        dropped = len(self.blocks) - len(keep)
+        self.warnings.append(f"block limit: dropped {dropped} block(s)")
+        for bid in [b for b in self.inputs if b not in {blk.get("block_id") for blk in keep}]:
+            self.inputs.pop(bid, None)
+        kept_actions = {el.get("action_id") for blk in keep if blk.get("type") == "actions" for el in blk["elements"]}
+        for aid in [a for a in self.buttons if a not in kept_actions]:
+            self.buttons.pop(aid, None)
+        keep.append({"type": "context", "elements": [
+            {"type": "mrkdwn", "text": f"…{dropped} block(s) omitted (Slack allows 50 per message)"}]})
+        self.blocks = keep
+
+
+def render_surface(surface: dict, *, interactive: bool = True, footer: Optional[str] = None) -> Rendered:
+    """Render one A2UI surface. ``interactive=False`` drops buttons and shows inputs as text
+    (a card whose answer is in flight). ``footer`` (mrkdwn) is appended as a context line."""
+    try:
+        rendered = _Renderer(surface if isinstance(surface, dict) else {}, interactive).run()
+    except Exception as exc:  # pragma: no cover - last-resort degrade
+        rendered = Rendered([{"type": "section", "text": {"type": "mrkdwn", "text": "⚠️ Could not render this A2UI card"}}],
+                            "A2UI card", warnings=[f"render failed: {exc}"])
+    if footer:
+        if len(rendered.blocks) >= MAX_BLOCKS:
+            rendered.blocks = rendered.blocks[: MAX_BLOCKS - 1]
+        rendered.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(footer, MAX_SECTION_TEXT)}]})
+        rendered.text = clip(f"{rendered.text} · {plain(footer)}", MAX_FALLBACK_TEXT)
+    return rendered
+
+
+def apply_state_values(model: dict, inputs: dict[str, dict[str, str]], state_values: dict) -> dict:
+    """Write Slack ``state.values`` (from a block_actions payload) into the data model at each
+    input's bound path. Unknown blocks are ignored; returns the (mutated) model."""
+    if not isinstance(state_values, dict):
+        return model
+    for block_id, spec in (inputs or {}).items():
+        entry = (state_values.get(block_id) or {}).get(spec.get("action_id")) or {}
+        if not isinstance(entry, dict) or not entry or not spec.get("path"):
+            continue  # not in this payload: keep the data model's value
+        kind = spec.get("kind")
+        if kind == "text":
+            value: Any = entry.get("value") or ""
+        elif kind == "number":
+            raw = entry.get("value")
+            if raw in (None, ""):
+                continue
+            try:
+                num = float(raw)
+                value = int(num) if num.is_integer() else num
+            except (TypeError, ValueError):
+                continue
+        elif kind == "bool":
+            value = bool(entry.get("selected_options"))
+        elif kind == "multi":
+            value = [o.get("value") for o in entry.get("selected_options") or [] if isinstance(o, dict)]
+        elif kind == "single":
+            opt = entry.get("selected_option")
+            value = [opt.get("value")] if isinstance(opt, dict) else []
+        elif kind == "date":
+            value = entry.get("selected_date") or ""
+        elif kind == "time":
+            value = entry.get("selected_time") or ""
+        elif kind == "datetime":
+            ts = entry.get("selected_date_time")
+            if not ts:
+                continue
+            from datetime import datetime, timezone
+            value = datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        else:
+            continue
+        set_path(model, spec["path"], value)
+    return model
+
+
+def resolve_action(surface: dict, component_id: str, scope: str = "") -> Optional[dict]:
+    """The A2UI ``action`` (renderer -> agent) a click on *component_id* produces, bindings
+    resolved against the surface's current data model; ``None`` if it has no event action."""
+    comps = surface.get("components") or []
+    if isinstance(comps, dict):
+        comps = [dict(v, id=k) for k, v in comps.items() if isinstance(v, dict)]
+    comp = next((c for c in comps if isinstance(c, dict) and str(c.get("id")) == component_id), None)
+    if comp is None:
+        return None
+    action = comp.get("action") or {}
+    event = action.get("event") if isinstance(action, dict) else None
+    if not isinstance(event, dict) and isinstance(action, dict) and action.get("name"):  # v0.8 {name, context[]}
+        ctx_list = action.get("context") or []
+        event = {"name": action["name"], "context": {
+            i.get("key"): i.get("value") for i in ctx_list if isinstance(i, dict) and i.get("key")}}
+    if not isinstance(event, dict) or not event.get("name"):
+        return None
+    ctx = _Ctx(surface.get("dataModel") or {}, scope or "")
+    out = {"name": str(event["name"]), "surfaceId": str(surface.get("surfaceId") or ""),
+           "sourceComponentId": component_id,
+           "context": resolve(event.get("context") or {}, ctx)}
+    if event.get("userMessage") is not None:
+        out["userMessage"] = to_text(resolve(event.get("userMessage"), ctx))
+    return out
+
+
+def block_kit_builder_url(blocks: list[Block]) -> str:
+    from urllib.parse import quote
+    return "https://app.slack.com/block-kit-builder/#" + quote(json.dumps({"blocks": blocks}, ensure_ascii=False,
+                                                                          separators=(",", ":")), safe="")
