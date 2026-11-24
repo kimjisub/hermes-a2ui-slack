@@ -580,7 +580,7 @@ def check_results(checks: Any, ev: Evaluator, scope: Scope) -> list[dict]:
         if not isinstance(rule, dict) or "condition" not in rule:
             continue
         fallback = rule.get("message")
-        before = len(ev.errors)
+        was_pending, ev.pending = ev.pending, False
         try:
             result = ev.value(rule["condition"], scope)
         except EvalError as exc:
@@ -588,8 +588,11 @@ def check_results(checks: Any, ev: Evaluator, scope: Scope) -> list[dict]:
             failures.append({"valid": False, "message": fallback or exc.message, "severity": "error",
                              "code": exc.code})
             continue
-        if ev.pending and len(ev.errors) == before and result is None:
-            failures.append({"valid": False, "message": "Checking…", "severity": "info", "code": "PENDING"})
+        finally:
+            pending, ev.pending = ev.pending, was_pending or ev.pending
+        if pending:  # depends on an agent function that has not answered yet: block until it does
+            failures.append({"valid": False, "message": "Waiting for the agent to check this…", "severity": "error",
+                             "code": "PENDING"})
             continue
         if is_validation_result(result):
             if not result["valid"]:

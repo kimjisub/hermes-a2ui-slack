@@ -13,24 +13,27 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from . import catalog as _catalog
 from . import validate
-from .functions import set_path
+from .functions import Evaluator, get_path, set_path, to_text
 from .renderer import (BUTTON_ACTION, INPUT_ACTION, MODAL_ACTION, TAB_ACTION, action_refs, apply_state_values,
                        blocking_failures,
                        render_modal, clip, esc, plain, press_failures, render_surface,
-                       resolve_action_ex)
+                       resolve_action_ex, resolve_function_action)
 
 MAX_COMPONENTS = 300
 MAX_FRAMES = 20
 MAX_PAYLOAD_CHARS = 100_000
 MAX_INJECT_CHARS = 8000
 STATE_TTL_SECONDS = 14 * 24 * 3600
-KINDS = ("createSurface", "updateComponents", "updateDataModel", "deleteSurface")
+SURFACE_KINDS = ("createSurface", "updateComponents", "updateDataModel", "deleteSurface")
+RPC_KINDS = ("callRendererFunction", "agentFunctionResponse")
+KINDS = SURFACE_KINDS + RPC_KINDS
 
 
 @dataclass
@@ -92,6 +95,14 @@ class SurfaceStore:
             if surfaces.pop(key, None) is not None:
                 self._save(surfaces)
 
+    def find_rpc(self, session_key: str, call_id: str) -> Optional[tuple[str, dict]]:
+        """The surface of *session_key* waiting for the agent's answer to *call_id*."""
+        with self._lock:
+            for key, rec in self._load().items():
+                if rec.get("session_key") == session_key and call_id in (rec.get("rpc") or {}):
+                    return key, rec
+        return None
+
     def find_by_message(self, channel: str, ts: str) -> Optional[tuple[str, dict]]:
         with self._lock:
             for key, rec in self._load().items():
@@ -125,8 +136,12 @@ def parse_messages(raw: Any) -> list[dict]:
         if len(kinds) != 1:
             raise ValueError(f"messages[{i}] needs exactly one of {', '.join(KINDS)}")
         body = msg[kinds[0]]
-        if not isinstance(body, dict) or not str(body.get("surfaceId") or "").strip():
+        if not isinstance(body, dict):
+            raise ValueError(f"messages[{i}].{kinds[0]} must be an object")
+        if kinds[0] in SURFACE_KINDS and not str(body.get("surfaceId") or "").strip():
             raise ValueError(f"messages[{i}].{kinds[0]}.surfaceId is required")
+        if kinds[0] in RPC_KINDS and not str(body.get("functionCallId") or "").strip():
+            raise ValueError(f"messages[{i}].{kinds[0]}.functionCallId is required")
         out.append({"kind": kinds[0], "body": body, "version": str(msg.get("version") or "")})
     return out
 
@@ -146,6 +161,8 @@ class Plan:
     notes: list = field(default_factory=list)
     errors: list = field(default_factory=list)   # renderer_to_agent ``error`` envelopes
     frames: list = field(default_factory=list)   # work snapshots after each envelope (progressive)
+    renderer_calls: list = field(default_factory=list)  # validated callRendererFunction, run after the writes
+    responses: list = field(default_factory=list)  # renderer_to_agent messages answered while planning
 
 
 def plan_messages(store: SurfaceStore, session: Session, messages: list[dict], *, frames: bool = False) -> Plan:
@@ -158,6 +175,14 @@ def plan_messages(store: SurfaceStore, session: Session, messages: list[dict], *
     deleted: dict[str, dict] = {}
     for msg in messages:
         kind, body = msg["kind"], msg["body"]
+        if kind == "callRendererFunction":
+            _plan_renderer_call(plan, store, session, body)
+            continue
+        if kind == "agentFunctionResponse":
+            _plan_agent_response(plan, store, session, body)
+            if frames:
+                plan.frames.append(json.loads(json.dumps(plan.work)))
+            continue
         sid = str(body["surfaceId"]).strip()
         key = surface_key(session.session_key, sid)
         if msg["version"] and msg["version"] != "1.0":
@@ -229,6 +254,177 @@ def plan_messages(store: SurfaceStore, session: Session, messages: list[dict], *
     return plan
 
 
+# --- function RPC (A2UI v1.0 callRendererFunction / callAgentFunction) ------------------
+
+def _rpc_error(call_id: str, code: str, message: str) -> dict:
+    return {"version": "1.0", "rendererFunctionResponse": {"functionCallId": call_id,
+                                                           "error": {"code": code, "message": message}}}
+
+
+def _plan_renderer_call(plan: Plan, store: SurfaceStore, session: Session, body: dict) -> None:
+    """``callRendererFunction``: validate now (catalog, ``allowedCallers``, user activation,
+    arguments) and run after the card writes. The surface data model is captured here, so
+    envelopes before the call apply first and later ones do not leak into it."""
+    call_id = str(body["functionCallId"])
+    fc = body.get("callFunction") if isinstance(body.get("callFunction"), dict) else {}
+    name, cat_id = str(fc.get("@call") or ""), fc.get("catalogId")
+    if not name or not cat_id:
+        plan.responses.append({"version": "1.0", "error": {
+            "code": "INVALID_FUNCTION_CALL", "functionCallId": call_id,
+            "message": "Malformed callRendererFunction payload: callFunction needs @call and catalogId."}})
+        return
+    cat = _catalog.DEFAULT_CATALOGS.get(cat_id)
+    if cat is None:
+        plan.responses.append(_rpc_error(call_id, "INVALID_FUNCTION_CALL", f"Catalog not registered: {cat_id}"))
+        return
+    fdef = cat.functions.get(name)
+    if fdef is None or name not in _catalog.LOCAL_FUNCTIONS.get(cat_id, ()):
+        plan.responses.append(_rpc_error(call_id, "INVALID_FUNCTION_CALL", f"Function '{name}' is not registered in {cat_id}."))
+        return
+    if fdef.allowed_callers == "rendererOnly" or fdef.requires_user_activation:
+        why = "requires user activation" if fdef.requires_user_activation else f"allowedCallers is {fdef.allowed_callers}"
+        plan.responses.append(_rpc_error(call_id, "INVALID_FUNCTION_CALL",
+                                         f"Function '{name}' cannot be called by agent ({why})."))
+        return
+    rec_key, snapshot = None, None
+    if body.get("surfaceId"):
+        rec_key = surface_key(session.session_key, str(body["surfaceId"]))
+        rec = plan.work[rec_key] if rec_key in plan.work else store.get(rec_key)
+        if rec is None:
+            plan.responses.append(_rpc_error(call_id, "INVALID_FUNCTION_CALL",
+                                             f"No active surface {body['surfaceId']} in this conversation."))
+            return
+        snapshot = json.loads(json.dumps(rec.get("dataModel") or {}))
+    raw_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+    ev = Evaluator(snapshot or {}, catalog_id=cat_id)
+    args = {k: ev.resolve(v) for k, v in raw_args.items()}
+    if ev.errors:
+        plan.responses.append(_rpc_error(call_id, "EXECUTION_ERROR", "; ".join(e["message"] for e in ev.errors)))
+        return
+    missing = [a for a in fdef.required_args if a not in args]
+    unknown = [a for a in args if a not in fdef.args]
+    if missing or unknown:
+        detail = ", ".join([f"missing {a}" for a in missing] + [f"unknown {a}" for a in unknown])
+        plan.responses.append(_rpc_error(call_id, "INVALID_FUNCTION_CALL", f"Function '{name}': {detail}"))
+        return
+    plan.renderer_calls.append({"id": call_id, "name": name, "catalogId": cat_id, "args": args,
+                                "surfaceKey": rec_key, "dataModel": snapshot})
+
+
+def _plan_agent_response(plan: Plan, store: SurfaceStore, session: Session, body: dict) -> None:
+    """``agentFunctionResponse``: settle the pending ``callAgentFunction`` and re-render its card."""
+    call_id = str(body["functionCallId"])
+    if ("value" in body) == ("error" in body):
+        plan.responses.append({"version": "1.0", "error": {
+            "code": "VALIDATION_FAILED", "functionCallId": call_id,
+            "message": "agentFunctionResponse needs exactly one of value / error"}})
+        return
+    found = next(((k, r) for k, r in plan.work.items() if r and call_id in (r.get("rpc") or {})), None) \
+        or store.find_rpc(session.session_key, call_id)
+    if found is None:
+        plan.responses.append({"version": "1.0", "error": {
+            "code": "INVALID_FUNCTION_CALL", "functionCallId": call_id,
+            "message": "No pending callAgentFunction with this id in this conversation."}})
+        return
+    key, rec = found
+    rec = json.loads(json.dumps(rec))
+    pending = rec["rpc"].pop(call_id)
+    error = body.get("error") if isinstance(body.get("error"), dict) else None
+    if pending.get("kind") == "binding":
+        rec.setdefault("agentValues", {})[pending["key"]] = {"error": error} if error else {"value": body.get("value")}
+        if error:  # a failed binding resolves to null and is reported (A2UI "Failure Propagation")
+            plan.responses.append({"version": "1.0", "error": {
+                "code": "EXPRESSION_ERROR", "functionCallId": call_id,
+                "message": f"{pending.get('name')}: {error.get('code')}: {error.get('message')}"}})
+    else:
+        rec.setdefault("ui", {}).setdefault("rpcStatus", {})[pending["inst"]] = (
+            {"state": "error", "name": pending.get("name"), "error": error} if error
+            else {"state": "done", "name": pending.get("name"), "value": body.get("value")})
+    plan.work[key] = rec
+
+
+def new_call_id() -> str:
+    return "fc_" + uuid.uuid4().hex[:16]
+
+
+def call_agent_envelope(surface_id: str, call_id: str, catalog_id: str, name: str, args: dict) -> dict:
+    return {"version": "1.0", "callAgentFunction": {"surfaceId": surface_id, "functionCallId": call_id,
+                                                     "callFunction": {"@call": name, "catalogId": catalog_id,
+                                                                      "args": args}}}
+
+
+def register_agent_calls(rec: dict, rendered: Any) -> list[dict]:
+    """Give the agent-side calls a render needs an id and remember them on the record.
+
+    The calls come from the render's bindings and from its ``@checks`` (evaluated in a validate
+    pass, so a check such as ``inStock`` is asked before the user presses). Returns the
+    ``callAgentFunction`` envelopes to send. A call already pending or answered (same catalog,
+    function and resolved arguments) is not sent again (spec: reactive calls MAY share)."""
+    out: list[dict] = []
+    calls = rec.setdefault("agentCalls", {})
+    rpc = rec.setdefault("rpc", {})
+    wanted = list(getattr(rendered, "agent_calls", None) or [])
+    if not rec.get("frozen"):
+        wanted += render_surface(rec, validate=True).agent_calls
+    for call in wanted:
+        if call["key"] in calls or call["key"] in (rec.get("agentValues") or {}):
+            continue
+        call_id = new_call_id()
+        calls[call["key"]] = call_id
+        rpc[call_id] = {"kind": "binding", "key": call["key"], "name": call["name"]}
+        out.append(call_agent_envelope(rec["surfaceId"], call_id, call["catalogId"], call["name"], call["args"]))
+    return out
+
+
+def forget_agent_calls(rec: dict, envelopes: list[dict]) -> None:
+    """Undo :func:`register_agent_calls` for envelopes that could not be delivered."""
+    for env in envelopes:
+        pend = (rec.get("rpc") or {}).pop(env["callAgentFunction"]["functionCallId"], {})
+        (rec.get("agentCalls") or {}).pop(pend.get("key"), None)
+
+
+def rpc_message(envelopes: list[dict], user_id: str = "") -> str:
+    """The injected text for renderer -> agent ``callAgentFunction`` requests."""
+    lines = ["[A2UI callAgentFunction] " + json.dumps(e, ensure_ascii=False, separators=(",", ":")) for e in envelopes]
+    lines.append('Answer each with a2ui_render(messages=[{"version":"1.0","agentFunctionResponse":'
+                 '{"functionCallId":"…","value":…}}]) or "error":{"code","message"} instead of "value".'
+                 + (f" by=<@{user_id}>" if user_id else ""))
+    return clip("\n".join(lines), MAX_INJECT_CHARS)
+
+
+def _code_block(text: str) -> str:
+    return "```" + text.replace("```", "``\u200b`") + "```"
+
+
+async def run_renderer_calls(plan: Plan, session: Session, slack: SlackOps) -> list[dict]:
+    """Execute the validated ``callRendererFunction``s: one ``rendererFunctionResponse`` each."""
+    out: list[dict] = []
+    for call in plan.renderer_calls:
+        name, args = call["name"], call["args"]
+        try:
+            value: Any = None
+            if name == "notify":
+                if not session.actor_id:
+                    raise RuntimeError("no user to notify in this conversation")
+                await slack.ephemeral(channel=session.chat_id, user=session.actor_id,
+                                      thread_ts=session.thread_id or None, text=clip(to_text(args.get("message")), 3000))
+            elif name == "copyText":
+                label, text = to_text(args.get("label")), to_text(args.get("text"))
+                blocks = ([{"type": "context", "elements": [{"type": "mrkdwn", "text": clip(esc(label), 3000)}]}]
+                          if label else [])
+                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": clip(_code_block(text), 3000)}})
+                await slack.post(channel=session.chat_id, thread_ts=session.thread_id or None,
+                                 text=clip(label or text, 3000), blocks=blocks)
+            elif name == "getDataModel":
+                value = get_path(call.get("dataModel") or {}, str(args.get("path") or "/"))
+            else:
+                raise RuntimeError(f"no implementation for {name}")
+            out.append({"version": "1.0", "rendererFunctionResponse": {"functionCallId": call["id"], "value": value}})
+        except Exception as exc:
+            out.append(_rpc_error(call["id"], "EXECUTION_ERROR", f"{name} failed: {exc}"))
+    return out
+
+
 SlackCall = Callable[..., Awaitable[dict]]
 
 
@@ -267,6 +463,7 @@ async def commit(store: SurfaceStore, session: Session, work: dict, slack: Slack
         rendered = render_record(rec)
         rec["inputs"], rec["buttons"], rec["tabs"], rec["live"], rec["modals"] = (
             rendered.inputs, rendered.buttons, rendered.tabs, rendered.live, rendered.modals)
+        agent_calls = register_agent_calls(rec, rendered)
         if rec.get("ts"):
             await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
             op = "updated"
@@ -279,6 +476,7 @@ async def commit(store: SurfaceStore, session: Session, work: dict, slack: Slack
         results.append({"surfaceId": rec["surfaceId"], "op": op, "blocks": len(rendered.blocks),
                         "buttons": len(rendered.buttons), "inputs": len(rendered.inputs),
                         **({"warnings": rendered.warnings} if rendered.warnings else {}),
+                        **({"agentCalls": agent_calls} if agent_calls else {}),
                         **({"errors": render_errors(rec["surfaceId"], rendered.errors)} if rendered.errors else {})})
     return results
 
@@ -363,12 +561,18 @@ def render_record(rec: dict, **kw: Any):
     return render_surface(rec, **kw)
 
 
-async def refresh(store: SurfaceStore, key: str, rec: dict, slack: SlackOps) -> None:
-    """Re-render *rec* locally (no agent turn) and edit its Slack message."""
+async def refresh(store: SurfaceStore, key: str, rec: dict, slack: SlackOps,
+                  inject: Optional[Callable[[str, str], bool]] = None) -> None:
+    """Re-render *rec* locally (no agent turn) and edit its Slack message. Agent-side functions
+    that bindings newly need go out as ``callAgentFunction`` through *inject*."""
     rendered = render_record(rec)
     if not rec.get("frozen"):
         rec["inputs"], rec["buttons"] = rendered.inputs, rendered.buttons
     rec["tabs"], rec["live"], rec["modals"] = rendered.tabs, rendered.live, rendered.modals
+    if inject is not None:
+        envelopes = register_agent_calls(rec, rendered)
+        if envelopes and not inject(rec.get("session_key") or "", rpc_message(envelopes)):
+            forget_agent_calls(rec, envelopes)  # not delivered: a later render retries
     store.put(key, rec)
     if rec.get("ts"):
         await slack.update(channel=rec["channel"], ts=rec["ts"], text=rendered.text, blocks=rendered.blocks)
@@ -391,9 +595,10 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
     if action_id.startswith(MODAL_ACTION):
         return await _open_modal(body, action, store=store, slack=slack, authorize=authorize)
     if action_id.startswith(TAB_ACTION):
-        return await _handle_tab(body, action, store=store, slack=slack)
+        return await _handle_tab(body, action, store=store, slack=slack, inject=inject)
     if action_id.startswith(INPUT_ACTION):
-        return await _handle_input(body, action, store=store, slack=slack, throttle=throttle or IMMEDIATE)
+        return await _handle_input(body, action, store=store, slack=slack, throttle=throttle or IMMEDIATE,
+                                   inject=inject)
     if not action_id.startswith(BUTTON_ACTION):
         return "ignored"  # input elements send nothing on their own; stray selects just ack
     found = store.find_by_message(channel, ts)
@@ -423,7 +628,7 @@ async def handle_click(body: dict, action: dict, *, store: SurfaceStore, slack: 
         # Checks failed: keep the card interactive, show the messages inline and privately, inject nothing.
         ui["checkErrors"] = failures
         try:
-            await refresh(store, key, rec, slack)
+            await refresh(store, key, rec, slack, inject)
         except Exception:
             store.put(key, rec)
         lines = [f"• {f.get('message') or 'Invalid value'}" for fs in failures.values() for f in fs
@@ -443,7 +648,12 @@ async def _dispatch(rec: dict, key: str, component_id: str, scope: str, user_id:
                     store: SurfaceStore, slack: SlackOps, inject: Callable[[str, str], bool],
                     channel: str, thread_ts: str) -> str:
     """Send a pressed Button's ``action`` to the agent and freeze the card (shared by card
-    buttons, modal buttons and modal submit)."""
+    buttons, modal buttons and modal submit). A ``functionCall`` action runs locally (Slack
+    catalog ``notify`` / ``copyText``) or goes to the agent as ``callAgentFunction``."""
+    fn, fn_errors = resolve_function_action(rec, component_id, scope)
+    if fn is not None or fn_errors:
+        return await _dispatch_function(rec, key, component_id, scope, user_id, fn, fn_errors, store=store,
+                                        slack=slack, inject=inject, channel=channel, thread_ts=thread_ts)
     a2ui_action, action_errors = resolve_action_ex(rec, component_id, scope)
     if action_errors:
         # Action pipeline failure: dispatch nothing, report the error (A2UI v1.0 "Failure Propagation").
@@ -474,7 +684,54 @@ async def _dispatch(rec: dict, key: str, component_id: str, scope: str, user_id:
     return "injected"
 
 
-async def _handle_tab(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps) -> str:
+async def _dispatch_function(rec: dict, key: str, component_id: str, scope: str, user_id: str,
+                             fn: Optional[dict], fn_errors: list[dict], *, store: SurfaceStore, slack: SlackOps,
+                             inject: Callable[[str, str], bool], channel: str, thread_ts: str) -> str:
+    if fn_errors or fn is None:
+        store.put(key, rec)
+        inject(rec.get("session_key") or "", error_message(render_errors(rec["surfaceId"], fn_errors)))
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text="This button could not run: " + "; ".join(e["message"] for e in fn_errors)[:500])
+        return "action_error"
+    name, args = fn["@call"], fn["args"]
+    if fn["local"]:
+        store.put(key, rec)
+        if fn["catalogId"] == _catalog.SLACK_CATALOG_ID and name == "notify":
+            await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                                  text=clip(to_text(args.get("message")), 3000))
+        elif fn["catalogId"] == _catalog.SLACK_CATALOG_ID and name == "copyText":
+            label = to_text(args.get("label"))
+            await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                                  text=clip((label + "\n" if label else "") + _code_block(to_text(args.get("text"))), 3000))
+        # openUrl ran in the user's browser (link button); other basic functions have no effect.
+        return "local_function"
+    inst = component_id if not scope else f"{component_id}@{scope}"
+    rpc = rec.setdefault("rpc", {})
+    if any(v.get("kind") == "action" and v.get("inst") == inst for v in rpc.values()):
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text="Still waiting for the agent to answer this one.")
+        return "rpc_pending"
+    call_id = new_call_id()
+    envelope = call_agent_envelope(rec["surfaceId"], call_id, fn["catalogId"], name, args)
+    rpc[call_id] = {"kind": "action", "inst": inst, "name": name}
+    rec.setdefault("ui", {}).setdefault("rpcStatus", {})[inst] = {"state": "pending", "name": name}
+    store.put(key, rec)
+    if not inject(rec.get("session_key") or "", rpc_message([envelope], user_id)):
+        rpc.pop(call_id, None)
+        rec["ui"]["rpcStatus"].pop(inst, None)
+        store.put(key, rec)
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text="Could not deliver this to the agent (check plugins.entries.a2ui-slack.allow_gateway_injection and the gateway log).")
+        return "inject_failed"
+    try:
+        await refresh(store, key, rec, slack)
+    except Exception:
+        pass
+    return "agent_call"
+
+
+async def _handle_tab(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps,
+                      inject: Optional[Callable[[str, str], bool]] = None) -> str:
     """Tab bar press: switch the active tab and re-render locally (no agent turn).
 
     Anyone who can see the card may switch tabs (it only changes what is shown); typed input is
@@ -497,11 +754,12 @@ async def _handle_tab(body: dict, action: dict, *, store: SurfaceStore, slack: S
     if not rec.get("frozen"):
         apply_state_values(rec.setdefault("dataModel", {}), rec.get("inputs") or {}, _state_values(body))
     rec.setdefault("ui", {}).setdefault("tabs", {})[inst] = int(index)
-    await refresh(store, key, rec, slack)
+    await refresh(store, key, rec, slack, inject)
     return "tab_switched"
 
 
-async def _handle_input(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps, throttle: Throttle) -> str:
+async def _handle_input(body: dict, action: dict, *, store: SurfaceStore, slack: SlackOps, throttle: Throttle,
+                        inject: Optional[Callable[[str, str], bool]] = None) -> str:
     """An input changed (``dispatch_action``): fold the new values into the data model and, when
     other components depend on them, schedule a throttled local re-render. No agent turn."""
     channel, ts, _thread_ts, _user = _origin(body)
@@ -528,7 +786,7 @@ async def _handle_input(body: dict, action: dict, *, store: SurfaceStore, slack:
                 latest["ui"]["checkErrors"] = still
             else:
                 latest["ui"].pop("checkErrors", None)
-        await refresh(store, key, latest, slack)
+        await refresh(store, key, latest, slack, inject)
 
     task = throttle.schedule(key, job)
     if task is not None and throttle is IMMEDIATE:

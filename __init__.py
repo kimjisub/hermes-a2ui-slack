@@ -196,29 +196,39 @@ def handle_tool(args: dict, **_kw: Any) -> str:
         return _err(f"invalid A2UI payload: {exc}")
     frames = plan.frames if progressive and plan.frames else [plan.work]
 
-    async def run() -> list[dict]:
+    async def run() -> tuple[list[dict], list[dict]]:
         results: list[dict] = []
+        ops = _slack_ops(session.team_id)
         for i, frame in enumerate(frames):
-            results = await core.commit(STORE, session, frame, _slack_ops(session.team_id), throttle=THROTTLE,
-                                        continuing=i > 0)
-        return results
+            results = await core.commit(STORE, session, frame, ops, throttle=THROTTLE, continuing=i > 0)
+        return results, await core.run_renderer_calls(plan, session, ops)
 
     future = asyncio.run_coroutine_threadsafe(run(), loop)
     try:
-        results = future.result(timeout=SLACK_TIMEOUT_S + len(frames) * THROTTLE.interval)
+        results, responses = future.result(timeout=SLACK_TIMEOUT_S + len(frames) * THROTTLE.interval)
     except Exception as exc:
         future.cancel()
         return _err(f"Slack rejected the card: {_slack_error(exc)}",
                     hint="fix the components (Block Kit limits) and call again; nothing else changed")
-    return json.dumps(tool_result(plan, results), ensure_ascii=False)
+    return json.dumps(tool_result(plan, results, responses), ensure_ascii=False)
 
 
-def tool_result(plan: "core.Plan", results: list[dict]) -> dict:
-    """The tool's JSON reply: applied surfaces, then renderer -> agent ``error`` messages."""
+def tool_result(plan: "core.Plan", results: list[dict], responses: Optional[list[dict]] = None) -> dict:
+    """The tool's JSON reply: applied surfaces, renderer -> agent ``error`` messages, and the other
+    renderer -> agent messages (``rendererFunctionResponse``, ``callAgentFunction``)."""
     errors = list(plan.errors)
+    to_agent: list[dict] = []
+    for msg in list(plan.responses) + list(responses or []):
+        (errors if "error" in msg else to_agent).append(msg)
     for item in results:
         errors += item.pop("errors", [])
+        to_agent += item.pop("agentCalls", [])
     out: dict[str, Any] = {"ok": not errors, "surfaces": results}
+    if to_agent:
+        out["rendererToAgent"] = to_agent
+        if any("callAgentFunction" in m for m in to_agent):
+            out["hint_rpc"] = ("The card needs agent functions: answer each callAgentFunction with an "
+                               "agentFunctionResponse envelope in a2ui_render (value or error).")
     if errors:
         out["errors"] = errors
         out["hint"] = "Envelopes with errors were skipped or rendered best-effort; fix them and send again."

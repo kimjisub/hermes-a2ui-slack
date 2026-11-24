@@ -42,8 +42,8 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import catalog as _catalog
-from .functions import (Evaluator, Scope, check_results, get_path, join_path, pointer_tokens,  # noqa: F401
-                        safe_url, set_path, to_bool, to_text)
+from .functions import (EvalError, Evaluator, Scope, call_key, check_results, get_path, join_path,  # noqa: F401
+                        pointer_tokens, safe_url, set_path, to_bool, to_text)
 
 MAX_BLOCKS = 50
 MAX_MODAL_BLOCKS = 100
@@ -60,6 +60,7 @@ MAX_INLINE_CHOICES = 10
 MAX_INPUT_LABEL = 2000
 MAX_FALLBACK_TEXT = 3000
 MAX_DEPTH = 24
+MAX_AGENT_CALLS = 10    # pending callAgentFunction requests one render may start
 MAX_TABLES = 1          # Slack renders at most one table block per message
 MAX_TABLE_ROWS = 100
 MAX_TABLE_COLUMNS = 20
@@ -119,6 +120,8 @@ class Rendered:
     live: list[str] = field(default_factory=list)
     # modal trigger action_id -> {"modal": Modal component id, "scope", "index"}
     modals: dict[str, dict] = field(default_factory=dict)
+    # agent-side functions used by bindings with no answer yet: [{"key", "catalogId", "name", "args"}]
+    agent_calls: list[dict] = field(default_factory=list)
 
 
 # --- data model and dynamic values (see functions.py) -------------------------------
@@ -218,7 +221,9 @@ class _Renderer:
         self.model = surface.get("dataModel") if isinstance(surface.get("dataModel"), dict) else {}
         # A surface without a catalogId renders against the basic catalog (lenient; see README).
         self.catalog_id = str(surface.get("catalogId") or _catalog.BASIC_CATALOG_ID)
-        self.ev = Evaluator(self.model, catalog_id=self.catalog_id)
+        self.agent_values = surface.get("agentValues") if isinstance(surface.get("agentValues"), dict) else {}
+        self.agent_calls: list[dict] = []
+        self.ev = Evaluator(self.model, catalog_id=self.catalog_id, agent=self._agent_value)
         self.interactive = interactive
         self.mode = mode          # "message" or "modal" (views cannot use every message block)
         self.safe = safe          # conservative output (retry after Slack rejected rich blocks)
@@ -272,7 +277,8 @@ class _Renderer:
         joined = " · ".join(" ".join(x.split()) for x in self.fallback if x and x.strip())
         text = clip(joined or "A2UI card", MAX_FALLBACK_TEXT)
         return Rendered(self.blocks, text, self.inputs, self.buttons, self.warnings, list(self.ev.errors),
-                        check_failures=self.check_failures, tabs=self.tabs, live=self.live, modals=self.modals)
+                        check_failures=self.check_failures, tabs=self.tabs, live=self.live, modals=self.modals,
+                        agent_calls=self.agent_calls)
 
     def children_of(self, comp: dict, ctx: Ctx) -> list[tuple[str, Ctx]]:
         kids = comp.get("children")
@@ -345,6 +351,16 @@ class _Renderer:
 
     def _str(self, value: Any, ctx: Ctx) -> str:
         return to_text(self.ev.resolve(value, ctx))
+
+    def _agent_value(self, catalog_id: str, name: str, args: dict) -> tuple[bool, Any]:
+        """Agent-side function in a binding: the cached ``agentFunctionResponse`` value, or a pending
+        call (shown as "…") that the caller sends as ``callAgentFunction``."""
+        key = call_key(catalog_id, name, args)
+        if key in self.agent_values:
+            return True, (self.agent_values[key] or {}).get("value")
+        if key not in {c["key"] for c in self.agent_calls} and len(self.agent_calls) < MAX_AGENT_CALLS:
+            self.agent_calls.append({"key": key, "catalogId": catalog_id, "name": name, "args": args})
+        return False, "…"
 
     def _own(self, value: Any, ctx: Ctx) -> Any:
         """Resolve an input's own value binding without counting it as a dependency: an input
@@ -597,6 +613,7 @@ class _Renderer:
             button["style"] = "danger"
         self.buttons[action_id] = {"component": cid, "scope": ctx.path}
         self.blocks.append({"type": "actions", "elements": [button], "_merge": True})
+        self._rpc_status(inst)
         self._checks(comp, ctx, inst, None)
 
     def _checks(self, comp: dict, ctx: Ctx, inst: str, block_id: Optional[str]) -> None:
@@ -618,6 +635,21 @@ class _Renderer:
             text = "\n".join(f"{icon.get(f.get('severity'), '❗')} {esc(str(f.get('message') or 'Invalid value'))}"
                              for f in shown)
             self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(text, MAX_SECTION_TEXT)}]})
+
+    def _rpc_status(self, inst: str) -> None:
+        """Under a button whose action is an agent function: waiting / answered / failed."""
+        st = (self.ui.get("rpcStatus") or {}).get(inst)
+        if not isinstance(st, dict):
+            return
+        name = esc(str(st.get("name") or "function"))
+        if st.get("state") == "pending":
+            text = f"⏳ Waiting for the agent: `{name}`…"
+        elif st.get("state") == "error":
+            err = st.get("error") or {}
+            text = f"⚠️ `{name}` failed: {esc(str(err.get('message') or err.get('code') or 'error'))}"
+        else:
+            text = f"↩️ `{name}` → {esc(clip(to_text(st.get('value')), 1500))}"
+        self.blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip(text, MAX_SECTION_TEXT)}]})
 
     def _value_path(self, comp: dict, ctx: Ctx, key: str = "value") -> Optional[str]:
         val = comp.get(key)
@@ -1139,3 +1171,35 @@ def render_modal(surface: dict, modal_id: str, scope: str = "", index: Optional[
     if notice is None and (submit or r.inputs):
         view["submit"] = _pt(submit["label"] if submit else "Done", MAX_VIEW_TEXT)
     return ModalView(view, r.inputs, r.buttons, r.tabs, r.live, submit, r.check_failures, list(r.ev.errors))
+
+
+def resolve_function_action(surface: dict, component_id: str, scope: str = "") -> tuple[Optional[dict], list[dict]]:
+    """A pressed Button's ``action.functionCall`` resolved for execution: ``{"@call", "catalogId",
+    "args", "local"}`` (``local``: this renderer implements it; otherwise it is an agent function
+    and goes out as ``callAgentFunction``). ``(None, [])`` when the action is not a function call."""
+    comp = find_component(surface, component_id) or {}
+    action = comp.get("action")
+    fc = action.get("functionCall") if isinstance(action, dict) else None
+    if not isinstance(fc, dict) or not fc.get("@call"):
+        return None, []
+    name = str(fc["@call"])
+    ev = Evaluator(surface.get("dataModel") or {}, catalog_id=str(surface.get("catalogId") or _catalog.BASIC_CATALOG_ID),
+                   user_activation=True)
+    try:
+        cat_id = ev._catalog_for(fc, None)
+    except EvalError as exc:
+        return None, [{"code": "EXPRESSION_ERROR", "message": exc.message}]
+    fdef = ev.catalogs[cat_id].functions.get(name)
+    if fdef is not None and fdef.allowed_callers == "agentOnly":
+        return None, [{"code": "EXPRESSION_ERROR",
+                       "message": f"Function '{name}' cannot be called by renderer (allowedCallers is agentOnly)"}]
+    ctx = Ctx(scope or "")
+    args = {k: ev.resolve(v, ctx) for k, v in (fc.get("args") or {}).items()} if isinstance(fc.get("args"), dict) else {}
+    if ev.errors:
+        return None, list(ev.errors)
+    missing = [a for a in (fdef.required_args if fdef else ()) if a not in args]
+    if missing:
+        return None, [{"code": "EXPRESSION_ERROR",
+                       "message": f"Function '{name}' is missing required argument(s): {', '.join(missing)}"}]
+    return {"@call": name, "catalogId": cat_id, "args": args,
+            "local": name in _catalog.LOCAL_FUNCTIONS.get(cat_id, ())}, []
