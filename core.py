@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -22,9 +23,11 @@ from . import catalog as _catalog
 from . import validate
 from .functions import Evaluator, get_path, set_path, to_text
 from .renderer import (BUTTON_ACTION, INPUT_ACTION, MODAL_ACTION, TAB_ACTION, action_refs, apply_state_values,
-                       blocking_failures,
+                       blocking_failures, find_component, is_link_button, normalize_components,
                        render_modal, clip, esc, plain, press_failures, render_surface,
                        resolve_action_ex, resolve_function_action)
+
+logger = logging.getLogger(__name__)
 
 MAX_COMPONENTS = 300
 MAX_FRAMES = 20
@@ -154,6 +157,19 @@ def _merge_components(existing: list, incoming: list) -> list:
     return list(by_id.values())
 
 
+def _canonical(plan: "Plan", sid: str, comps: Any) -> Any:
+    """Normalize incoming components to the canonical v1.0 shape once, at ingestion, so the stored
+    record (and every consumer: render, click resolution, checks, modals, RPC) sees one shape.
+    Older spellings (v0.8 nested ``component``, ``explicitList``, ``literalString``, v0.8 actions)
+    are accepted and noted, not rejected."""
+    if not isinstance(comps, list):
+        return comps
+    out = normalize_components(comps)
+    if out != comps:
+        plan.notes.append(f"{sid}: components in an older A2UI shape (v0.8) were normalized to v1.0")
+    return out
+
+
 @dataclass
 class Plan:
     """What one tool call does: final record per touched surface (``None`` = delete) + feedback."""
@@ -202,7 +218,7 @@ def plan_messages(store: SurfaceStore, session: Session, messages: list[dict], *
                 plan.notes.append(f"{sid}: no catalogId; using the basic catalog")
             elif catalog_id not in _catalog.DEFAULT_CATALOGS:
                 err("CATALOG_NOT_FOUND", f"unknown catalog {catalog_id}; basic-catalog components still render")
-            comps = body.get("components") or []
+            comps = _canonical(plan, sid, body.get("components") or [])
             errs = validate.validate_components(comps, surface_id=sid, surface_catalog=catalog_id)
             plan.errors += errs
             merged = _merge_components([], comps if isinstance(comps, list) else [])
@@ -229,9 +245,11 @@ def plan_messages(store: SurfaceStore, session: Session, messages: list[dict], *
             if not isinstance(comps, list) or not comps:
                 err("VALIDATION_FAILED", "updateComponents needs a non-empty components list", "/components")
                 continue
+            comps = _canonical(plan, sid, comps)
+            existing = normalize_components(rec.get("components") or [])
             plan.errors += validate.validate_components(comps, surface_id=sid, surface_catalog=rec.get("catalogId")
-                                                        or _catalog.BASIC_CATALOG_ID, existing=rec.get("components") or [])
-            merged = _merge_components(rec.get("components") or [], comps)
+                                                        or _catalog.BASIC_CATALOG_ID, existing=existing)
+            merged = _merge_components(existing, comps)
             if len(merged) > MAX_COMPONENTS:
                 err("VALIDATION_FAILED", f"too many components ({len(merged)} > {MAX_COMPONENTS})", "/components")
                 continue
@@ -704,8 +722,23 @@ async def _dispatch(rec: dict, key: str, component_id: str, scope: str, user_id:
                               text="This button could not run: " + "; ".join(e["message"] for e in action_errors)[:500])
         return "action_error"
     if a2ui_action is None:
-        store.put(key, rec)  # keep typed input; a link button has no agent event
-        return "no_event"
+        store.put(key, rec)  # keep typed input
+        comp = find_component(rec, component_id)
+        if is_link_button(comp):
+            return "no_event"  # a link button: Slack opened the URL, there is no agent event
+        # Never fail silently: the presser expected something to happen.
+        logger.warning("a2ui-slack: button press resolved to no action (surfaceId=%s component=%s)",
+                       rec.get("surfaceId"), component_id or "?")
+        why = (f"component {component_id!r} does not exist on surface {rec.get('surfaceId')}" if comp is None else
+               f"Button {component_id!r} has no action (needs action.event or action.functionCall)")
+        try:
+            inject(rec.get("session_key") or "", error_message([validate.error(
+                "VALIDATION_FAILED", str(rec.get("surfaceId") or ""), f"A user pressed a button but nothing was sent: {why}.")]))
+        except Exception:
+            logger.warning("a2ui-slack: could not report the missing action to the agent", exc_info=True)
+        await slack.ephemeral(channel=channel, user=user_id, thread_ts=thread_ts or None,
+                              text="This button has no action attached; nothing was sent to the agent.")
+        return "no_action"
     a2ui_action["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     text = action_message(a2ui_action, user_id, rec["dataModel"] if rec.get("sendDataModel") else None)
     rec["frozen"], rec["last_action"] = True, {**a2ui_action, "by": user_id}

@@ -111,6 +111,86 @@ _ICONS = {
     "remove": "➖", "money": "💰", "attach_money": "💰",
 }
 _LEGACY_COMPONENTS = {"MultipleChoice"}  # v0.8 names still accepted
+_V08_LITERALS = ("literalString", "literalNumber", "literalBoolean", "literalArray")
+
+
+def _normalize_value(value: Any) -> Any:
+    """v0.8 dynamic values in v1.0 form: ``{"literalString": x}`` -> ``x``, ``{"path": p}`` ->
+    ``{"@path": p}`` (recursively). ``{"path", "literalString"}`` (a path with a literal default)
+    has no v1.0 spelling and is kept; the evaluator still resolves it."""
+    if isinstance(value, dict):
+        if len(value) == 1:
+            key = next(iter(value))
+            if key in _V08_LITERALS:
+                return _normalize_value(value[key])
+            if key == "path" and isinstance(value["path"], str):
+                return {"@path": value["path"]}
+        return {k: _normalize_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_value(v) for v in value]
+    return value
+
+
+def _normalize_action(action: Any) -> Any:
+    """v0.8 ``{name, context: [{key, value}]}`` -> v1.0 ``{event: {name, context: {...}}}``; a
+    list-shaped event context and the v0.9 ``functionCall.call`` spelling are fixed too."""
+    if not isinstance(action, dict):
+        return action
+    action = dict(action)
+    if "event" not in action and "functionCall" not in action and isinstance(action.get("name"), str) \
+            and action["name"]:
+        event = {k: v for k, v in action.items() if k in ("name", "context", "userMessage")}
+        action = {"event": event}
+    event = action.get("event")
+    if isinstance(event, dict) and isinstance(event.get("context"), list):
+        action["event"] = dict(event, context={str(i["key"]): i.get("value") for i in event["context"]
+                                               if isinstance(i, dict) and i.get("key")})
+    fc = action.get("functionCall")
+    if isinstance(fc, dict) and "@call" not in fc and isinstance(fc.get("call"), str):
+        fc = {("@call" if k == "call" else k): v for k, v in fc.items()}
+        action["functionCall"] = fc
+    return action
+
+
+def normalize_component(comp: Any) -> Any:
+    """One component in canonical A2UI v1.0 shape: ``{"id", "component": "<Type>", ...props}``.
+
+    Accepts the v0.8 nested shape ``{"id", "component": {"<Type>": {...props}}}`` (outer keys such
+    as ``weight`` are kept), ``children: {explicitList | template}``, v0.8 actions and literal /
+    path values. Canonical input comes back unchanged (equal), so this is safe to apply on every
+    read and write."""
+    if not isinstance(comp, dict):
+        return comp
+    out = dict(comp)
+    inner = out.get("component")
+    if isinstance(inner, dict):  # v0.8 {"Text": {...}}
+        kind, props = next(iter(inner.items()), ("", {}))
+        outer = {k: v for k, v in out.items() if k not in ("id", "component")}
+        props = {k: v for k, v in (props if isinstance(props, dict) else {}).items() if k not in ("id", "component")}
+        out = ({"id": comp["id"]} if "id" in comp else {})
+        out.update({"component": str(kind or ""), **outer, **props})
+    kids = out.get("children")
+    if isinstance(kids, dict) and "explicitList" in kids:
+        out["children"] = kids["explicitList"]
+    elif isinstance(kids, dict) and "template" in kids:
+        tpl = kids["template"] if isinstance(kids["template"], dict) else {}
+        out["children"] = {"componentId": tpl.get("componentId"), "path": tpl.get("dataBinding") or tpl.get("path")}
+    for key, value in list(out.items()):
+        if key in ("id", "component", "children"):
+            continue
+        out[key] = _normalize_value(_normalize_action(value) if key == "action" else value)
+    return out
+
+
+def normalize_components(comps: Any) -> Any:
+    """:func:`normalize_component` over a list (or the legacy ``{id: component}`` map)."""
+    if isinstance(comps, dict):
+        comps = [dict(v, id=k) if isinstance(v, dict) else v for k, v in comps.items()]
+    if not isinstance(comps, list):
+        return comps
+    return [normalize_component(c) for c in comps]
+
+
 _TEXT_HEADING = {"h1", "h2"}
 _TEXT_SUBHEADING = {"h3", "h4", "h5", "h6"}
 # Block-level markdown that mrkdwn sections cannot show (lists, quotes, code fences, tables, headings).
@@ -232,9 +312,8 @@ class _Renderer:
     def __init__(self, surface: dict, interactive: bool, mode: str = "message", safe: bool = False,
                  validate: bool = False):
         self.surface_id = str(surface.get("surfaceId") or "surface")
-        comps = surface.get("components") or []
-        if isinstance(comps, dict):
-            comps = [dict(v, id=k) if isinstance(v, dict) else v for k, v in comps.items()]
+        # Canonical v1.0 shape for every consumer (records from older versions may hold v0.8 shapes).
+        comps = normalize_components(surface.get("components") or [])
         self.components: dict[str, dict] = {}
         for comp in comps if isinstance(comps, list) else []:
             if isinstance(comp, dict) and comp.get("id") is not None:
@@ -339,10 +418,7 @@ class _Renderer:
             self.warnings.append(f"cycle or depth limit at {comp_id!r}")
             return
         stack = stack | {key}
-        kind = str(comp.get("component") or "")
-        if isinstance(comp.get("component"), dict):  # v0.8 {"Text": {...}}
-            kind, props = next(iter(comp["component"].items()), ("", {}))
-            comp = {**(props if isinstance(props, dict) else {}), "id": comp_id}
+        kind = str(comp.get("component") or "")  # already canonical (normalize_components in __init__)
         handler = self._handler(comp, kind, comp_id)
         if handler is None:
             self.warnings.append(f"unsupported component {kind!r} ({comp_id})")
@@ -1191,10 +1267,19 @@ def resolve_action(surface: dict, component_id: str, scope: str = "") -> Optiona
 
 
 def find_component(surface: dict, component_id: str) -> Optional[dict]:
+    """The component *component_id* in canonical v1.0 shape (normalized on read, so records stored
+    by older versions in v0.8 shape still resolve their action)."""
     comps = surface.get("components") or []
     if isinstance(comps, dict):
         comps = [dict(v, id=k) for k, v in comps.items() if isinstance(v, dict)]
-    return next((c for c in comps if isinstance(c, dict) and str(c.get("id")) == component_id), None)
+    found = next((c for c in comps if isinstance(c, dict) and str(c.get("id")) == component_id), None)
+    return normalize_component(found) if found is not None else None
+
+
+def is_link_button(comp: Optional[dict]) -> bool:
+    """A Button whose action is ``openUrl``: Slack opens the URL itself, there is no agent event."""
+    fc = ((comp or {}).get("action") or {}).get("functionCall") if isinstance((comp or {}).get("action"), dict) else None
+    return isinstance(fc, dict) and (fc.get("@call") or fc.get("call")) == "openUrl"
 
 
 def resolve_action_ex(surface: dict, component_id: str, scope: str = "") -> tuple[Optional[dict], list[dict]]:
@@ -1253,6 +1338,8 @@ def action_refs(surface: dict, component_id: Optional[str], scope: str = "") -> 
         if isinstance(v, dict):
             if isinstance(v.get("@path"), str):
                 refs.add(join_path(scope, v["@path"]))
+            elif isinstance(v.get("path"), str) and not set(v) - {"path", "literalString"}:  # v0.8 path + default
+                refs.add(join_path(scope, v["path"]))
             for item in v.values():
                 walk(item)
         elif isinstance(v, list):

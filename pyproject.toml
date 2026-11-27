@@ -1,6 +1,6 @@
 [project]
 name = "hermes-a2ui-slack"
-version = "0.1.0"
+version = "0.1.1"
 description = "Hermes Agent plugin: render A2UI v1.0 surfaces as interactive Slack Block Kit cards."
 readme = "README.md"
 license = { text = "MIT" }
