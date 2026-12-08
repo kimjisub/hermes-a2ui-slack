@@ -1,6 +1,6 @@
 [project]
 name = "hermes-a2ui-slack"
-version = "0.2.0"
+version = "0.3.0"
 description = "Hermes Agent plugin: render A2UI v1.0 surfaces as interactive Slack Block Kit cards (adapter over a2ui-blockkit)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 # manager installs index requirements only (direct URL requirements are skipped and reported by
 # `hermes plugins validate`); install it into Hermes' environment by hand — see README.
 dependencies = [
-    "a2ui-blockkit @ git+https://github.com/kimjisub/a2ui-blockkit@366724ef4d98bf6ae658d4ef63731918bbf997b6",
+    "a2ui-blockkit @ git+https://github.com/kimjisub/a2ui-blockkit@a0ff9d7051f3e0bf3e608719793550907261a7be",
 ]
 
 [project.optional-dependencies]

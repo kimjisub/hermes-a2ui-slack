@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- Agent guidance: Slack sessions get a cache-safe system prompt section (`a2ui-slack.cards`,
+  through `ctx.register_system_prompt_section`) with the library's compact guide on when a card
+  beats text, plus how to call `a2ui_render` when Hermes' tool search defers plugin tools.
+  Setting `plugins.entries.a2ui-slack.settings.agent_guidance` (default `true`).
+- Every Block Kit block and element through a2ui-blockkit's Slack catalog (cards, carousels,
+  side-by-side layouts, containers, data tables, charts, streamed plans, context actions, selects,
+  file input, workflow buttons, auth providers).
+- Auth provider clicks (`auth_provider_connect` / `auth_provider_disconnect`) and external-select
+  typeahead (`block_suggestion`) are routed to the library.
+
+### Changed
+
+- Depends on a2ui-blockkit pinned to `a0ff9d7` (published at github.com/kimjisub/a2ui-blockkit).
+- README rewritten for the adapter. The earlier statement that Block Kit has no flex layout is
+  removed: Rows render as Slack layout blocks with weights as column widths.
+
+## 0.2.0
+
+- The plugin became a thin Hermes adapter over the a2ui-blockkit library.
+
 ## 0.1.1
 
 ### Fixed
