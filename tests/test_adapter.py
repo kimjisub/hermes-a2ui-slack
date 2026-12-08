@@ -65,6 +65,12 @@ class FakeApp:
             return fn
         return deco
 
+    def options(self, constraint):
+        def deco(fn):
+            self.options_handlers = getattr(self, "options_handlers", []) + [(constraint, fn)]
+            return fn
+        return deco
+
 
 class FakeCtx:
     def __init__(self, ok=True):
@@ -88,7 +94,10 @@ class FakeCtx:
         self.hooks.append((name, cb))
 
     def get_config(self, key, default=None):
-        return default
+        return self.settings.get(key, default) if hasattr(self, "settings") else default
+
+    def register_system_prompt_section(self, id, content, *, position="after_memory", max_chars=4000):
+        self.sections = getattr(self, "sections", []) + [(id, content, position, max_chars)]
 
 
 @pytest.fixture
@@ -207,6 +216,38 @@ def test_capabilities_tool(live, lib):
     plugin, *_ = live
     caps = json.loads(plugin.handle_capabilities({}))
     assert lib.SLACK_CATALOG_ID in caps["a2uiRendererCapabilities"]["1.0"]["supportedCatalogIds"]
+
+
+def test_guidance_section_registered_for_slack_sessions(plugin, lib):
+    ctx = FakeCtx()
+    plugin.register(ctx)
+    (sid, content, position, max_chars), = ctx.sections
+    assert sid == "a2ui-slack.cards" and position == "after_memory" and max_chars == 4000
+    text = content({"platform": "slack", "session_id": "s"})
+    assert "a2ui_render" in text and "tool_call" in text and "plain text" in text and len(text) <= 4000
+    assert text.startswith(lib.tools.agent_guidance(compact=True).strip()[:40])
+    assert content({"platform": "telegram"}) == ""
+    patterns = [p for p, _ in ctx.actions]
+    assert any(p.match("auth_provider_connect") for p in patterns)
+
+
+def test_guidance_setting_off_skips_the_section(plugin):
+    ctx = FakeCtx()
+    ctx.settings = {"agent_guidance": False}
+    plugin.register(ctx)
+    assert not getattr(ctx, "sections", [])
+
+
+def test_external_select_options_route_to_the_library(live, lib):
+    plugin, app, ctx, loop = live
+    acks = []
+
+    async def ack(**kw):
+        acks.append(kw)
+
+    asyncio.run(plugin._on_options(ack, {"type": "block_suggestion", "action_id": "a2ui:in:x", "value": "a"}))
+    assert acks == [{"options": []}]
+    assert app.options_handlers and app.options_handlers[0][1] is plugin._on_options
 
 
 def test_inject_uses_session_key_only(plugin):

@@ -1,6 +1,6 @@
 name: a2ui-slack
-version: "0.2.0"
-description: "Renders A2UI v1.0 (Agent-to-UI) surfaces as interactive Slack Block Kit cards in the current thread and routes button presses back to the same session as the next user turn. Adapter over the a2ui-blockkit library."
+version: "0.3.0"
+description: "Renders A2UI v1.0 (Agent-to-UI) surfaces as interactive Slack Block Kit cards in the current thread (every Block Kit block: cards, carousels, layouts, data tables, charts, streamed plans) and routes presses back to the same session as the next user turn. Adapter over the a2ui-blockkit library."
 author: "Jisub Kim"
 homepage: "https://github.com/kimjisub/hermes-a2ui-slack"
 repository: "https://github.com/kimjisub/hermes-a2ui-slack"
@@ -11,3 +11,8 @@ provides_tools:
   - a2ui_render
   - a2ui_capabilities
 provides_hooks: []
+config_schema:
+  agent_guidance:
+    type: bool
+    default: true
+    description: "Add a system prompt section to new Slack sessions telling the model when a card beats text and how to call a2ui_render when tool search defers it (about 2,600 characters, cache-safe)."

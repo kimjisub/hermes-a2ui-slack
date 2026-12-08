@@ -11,7 +11,10 @@ Hermes:
 * agent events via ``ctx.inject_message(session_key=...)`` — off by default in Hermes; needs
   ``plugins.entries.a2ui-slack.allow_gateway_injection: true``;
 * who may press: ``_compat.may_answer`` (requester, plus chat admins when Hermes exposes its
-  approval policy).
+  approval policy);
+* agent guidance: a cache-safe system prompt section (``ctx.register_system_prompt_section``) for
+  Slack sessions telling the model when a card beats text and how to reach the tool when Hermes'
+  tool search defers it (setting ``plugins.entries.a2ui-slack.settings.agent_guidance``, default on).
 
 Surface records: ``<HERMES_HOME>/cache/a2ui-slack/surfaces.json``.
 """
@@ -57,6 +60,15 @@ if _rt is None:
     sys.modules[_RT_NAME] = _rt
 
 _HERMES_NOTE = "\nHermes: cards go to THIS session's Slack thread only; a press arrives as your next user turn."
+GUIDANCE_SECTION_ID = "a2ui-slack.cards"
+GUIDANCE_SETTING = "agent_guidance"
+GUIDANCE_MAX_CHARS = 4000   # Hermes caps one plugin system prompt section at 4,000 chars
+# Hermes' tool search defers every plugin tool when it is active (tools/deferral.py
+# is_deferrable_tool_name: a plugin toolset is never "direct"), and there is no per-plugin opt-out.
+# The section therefore names the tools and the bridge call that reaches them.
+_DEFERRED_NOTE = ("\nIf `a2ui_render` is not in your tool list, Hermes' tool search has deferred it: call it with "
+                  "`tool_call` (name `a2ui_render`, arguments `{\"messages\": [...]}`), or find it with "
+                  "`tool_search` (\"slack card\"). Same for `a2ui_capabilities`.")
 
 if _tools is not None:
     TOOL_SCHEMA = dict(_tools.RENDER_SCHEMA, description=_tools.RENDER_SCHEMA["description"] + _HERMES_NOTE)
@@ -154,6 +166,22 @@ def handle_tool(args: dict, **_kw: Any) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
+def guidance_section(session_info: Any = None) -> str:
+    """System prompt section for a new session: the library's compact authoring guide plus the
+    tool-search note, for Slack sessions only (other platforms get nothing, which Hermes skips)."""
+    if _tools is None:
+        return ""
+    platform = ""
+    try:
+        platform = str((session_info or {}).get("platform") or "")
+    except Exception:
+        platform = ""
+    if platform and platform != "slack":
+        return ""
+    text = _tools.agent_guidance(compact=True).strip() + _DEFERRED_NOTE
+    return text[:GUIDANCE_MAX_CHARS]
+
+
 def handle_capabilities(_args: dict, **_kw: Any) -> str:
     """``a2ui_capabilities``: what this renderer supports (A2UI ``a2uiRendererCapabilities``)."""
     if MANAGER is None:
@@ -205,6 +233,21 @@ async def _on_view(ack: Any, body: dict) -> None:
     await handler(ack, body)
 
 
+async def _handle_options(ack: Any, body: dict) -> None:
+    data = await MANAGER.handle_options(body) if MANAGER is not None else {"options": []}
+    await ack(**data)
+
+
+async def _on_options(ack: Any, body: dict) -> None:
+    """``block_suggestion`` trampoline (external selects; reload-safe like :func:`_on_action`)."""
+    mod = sys.modules.get(__name__)
+    handler = getattr(mod, "_handle_options", None) if mod is not None else None
+    if handler is None:
+        await ack(options=[])
+        return
+    await handler(ack, body)
+
+
 def _wire(app: Any, adapter: Any) -> None:
     _rt.app, _rt.adapter = app, adapter
     try:
@@ -212,6 +255,11 @@ def _wire(app: Any, adapter: Any) -> None:
         app.view("a2ui:modal")(_on_view)
     except Exception:
         logger.warning("a2ui-slack: could not register the modal submit handler", exc_info=True)
+    try:
+        if hasattr(app, "options"):  # external select typeahead (block_suggestion)
+            app.options(re.compile("^" + re.escape("a2ui:")))(_on_options)
+    except Exception:
+        logger.warning("a2ui-slack: could not register the select options handler", exc_info=True)
     try:
         _rt.loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -230,4 +278,26 @@ def register(ctx: Any) -> None:
                       check_fn=lambda: _rt.app is not None,
                       description="Describe the A2UI catalogs and Slack limits of this renderer", emoji="🧩")
     ctx.register_slack_action_handler(re.compile("^" + re.escape("a2ui:")), _on_action)
+    # Auth provider blocks send fixed action ids (blocks/auth-provider-block).
+    ctx.register_slack_action_handler(re.compile("^auth_provider_(connect|disconnect)$"), _on_action)
     ctx.register_platform_handler("slack", _wire)
+    _register_guidance(ctx)
+
+
+def _register_guidance(ctx: Any) -> None:
+    """Agent guidance as a system prompt section, behind the ``agent_guidance`` setting (default
+    on). Older Hermes without ``register_system_prompt_section`` just skips it."""
+    try:
+        enabled = ctx.get_config(GUIDANCE_SETTING, default=True) if hasattr(ctx, "get_config") else True
+    except Exception:
+        enabled = True
+    if enabled is False or str(enabled).lower() in ("false", "0", "off", "no"):
+        logger.info("a2ui-slack: agent guidance disabled by settings.%s", GUIDANCE_SETTING)
+        return
+    register = getattr(ctx, "register_system_prompt_section", None)
+    if register is None or _tools is None:
+        return
+    try:
+        register(GUIDANCE_SECTION_ID, guidance_section, position="after_memory", max_chars=GUIDANCE_MAX_CHARS)
+    except Exception:
+        logger.warning("a2ui-slack: could not register the agent guidance section", exc_info=True)
