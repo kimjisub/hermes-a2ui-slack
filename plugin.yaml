@@ -1,5 +1,5 @@
 name: a2ui-slack
-version: "0.3.0"
+version: "0.3.1"
 description: "Renders A2UI v1.0 (Agent-to-UI) surfaces as interactive Slack Block Kit cards in the current thread (every Block Kit block: cards, carousels, layouts, data tables, charts, streamed plans) and routes presses back to the same session as the next user turn. Adapter over the a2ui-blockkit library."
 author: "Jisub Kim"
 homepage: "https://github.com/kimjisub/hermes-a2ui-slack"

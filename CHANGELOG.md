@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+### Changed
+
+- a2ui-blockkit pinned to `1d95bbd` (0.1.1), which fixes the three payloads Slack rejected when
+  every message golden was posted live: rich-text inputs in messages now render as multiline
+  plain-text inputs, workflow buttons only use real Workflow Builder link triggers (others become
+  link buttons), and an `invalid_blocks` reply is repaired element by element from Slack's
+  json-pointers (an undownloadable image becomes its alt text) before the conservative re-render.
+
 ## 0.3.0
 
 ### Added
